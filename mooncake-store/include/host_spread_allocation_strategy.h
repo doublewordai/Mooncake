@@ -26,6 +26,7 @@
 #include <glog/logging.h>
 
 #include "allocation_strategy.h"
+#include "segment.h"  // ScopedAllocatorAccess (only declared in allocation_strategy.h)
 
 namespace mooncake {
 

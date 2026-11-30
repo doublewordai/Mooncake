@@ -3,7 +3,11 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <memory>
 #include <chrono>
+#include <csignal>
+#include <dirent.h>
+#include <vector>
 #include <cstring>
 #include <cstdlib>
 #include <string>
@@ -62,6 +66,7 @@ class TempSocketDir {
     ~TempSocketDir() {
         if (dir_.empty()) return;
         unlink(path("sock").c_str());
+        unlink(path("sock.lock").c_str());
         rmdir(dir_.c_str());
     }
     bool valid() const { return !dir_.empty(); }
@@ -76,6 +81,46 @@ class TempSocketDir {
 bool isSocketFile(const std::string &path) {
     struct stat st;
     return lstat(path.c_str(), &st) == 0 && S_ISSOCK(st.st_mode);
+}
+
+// A listener that doesn't take the acceptor's path lock, as a process of an
+// older build would: bind + listen only.
+int bindRawListener(const std::string &path, int backlog) {
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    strncpy(addr.sun_path, path.c_str(), sizeof(addr.sun_path) - 1);
+    if (bind(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) < 0 ||
+        listen(fd, backlog) < 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+int connectNonBlocking(const std::string &path) {
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (fd < 0) return -1;
+    sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    strncpy(addr.sun_path, path.c_str(), sizeof(addr.sun_path) - 1);
+    if (connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) < 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+size_t openFdCount() {
+    size_t count = 0;
+    DIR *dir = opendir("/proc/self/fd");
+    if (!dir) return 0;
+    while (readdir(dir) != nullptr) ++count;
+    closedir(dir);
+    return count;
 }
 
 }  // namespace
@@ -426,15 +471,246 @@ TEST(UdsTransportTest, FilesystemSocketRefusesLiveListener) {
     auto first_result = first.start();
     ASSERT_TRUE(first_result) << first_result.error();
 
-    UdsAcceptor second(socket_path);
+    UdsAcceptor second(socket_path, 0660, std::chrono::milliseconds(200));
     second.registerHandler([](UdsConnection &) {});
     auto second_result = second.start();
     ASSERT_FALSE(second_result);
-    EXPECT_NE(second_result.error().find("in use"), std::string::npos);
+    EXPECT_NE(second_result.error().find("held by another acceptor"),
+              std::string::npos)
+        << second_result.error();
 
     // The first listener still owns the path.
     EXPECT_TRUE(UdsConnector(socket_path).connect());
     first.stop();
+}
+
+// A live listener that doesn't take the path lock (an older build) is found
+// by the probe and left alone.
+TEST(UdsTransportTest, FilesystemSocketRefusesLiveListenerWithoutLock) {
+    TempSocketDir dir;
+    ASSERT_TRUE(dir.valid());
+    const std::string socket_path = dir.path("sock");
+    int listener = bindRawListener(socket_path, 5);
+    ASSERT_GE(listener, 0);
+
+    UdsAcceptor acceptor(socket_path);
+    acceptor.registerHandler([](UdsConnection &) {});
+    auto start_result = acceptor.start();
+    ASSERT_FALSE(start_result);
+    EXPECT_NE(start_result.error().find("in use"), std::string::npos)
+        << start_result.error();
+    EXPECT_TRUE(isSocketFile(socket_path));
+    EXPECT_TRUE(UdsConnector(socket_path).connect());
+    close(listener);
+}
+
+// A probe that times out against a full accept backlog says nothing about
+// whether the listener is alive: startup must fail and keep the socket.
+TEST(UdsTransportTest, FilesystemSocketKeepsListenerWhenProbeTimesOut) {
+    TempSocketDir dir;
+    ASSERT_TRUE(dir.valid());
+    const std::string socket_path = dir.path("sock");
+    int listener = bindRawListener(socket_path, 0);
+    ASSERT_GE(listener, 0);
+    // Fill the backlog: connects succeed until the queue is full.
+    std::vector<int> pending;
+    for (int i = 0; i < 64; ++i) {
+        int fd = connectNonBlocking(socket_path);
+        if (fd < 0) break;
+        pending.push_back(fd);
+    }
+    ASSERT_FALSE(pending.empty());
+    ASSERT_LT(pending.size(), 64u) << "backlog never filled";
+
+    UdsAcceptor acceptor(socket_path);
+    acceptor.registerHandler([](UdsConnection &) {});
+    auto start_result = acceptor.start();
+    ASSERT_FALSE(start_result);
+    EXPECT_NE(start_result.error().find("Cannot tell"), std::string::npos)
+        << start_result.error();
+    EXPECT_TRUE(isSocketFile(socket_path));
+
+    // The original listener is still the one at the path.
+    for (int fd : pending) close(fd);
+    int accepted = accept(listener, nullptr, nullptr);
+    EXPECT_GE(accepted, 0);
+    if (accepted >= 0) close(accepted);
+    close(listener);
+}
+
+// Likewise a probe refused with EACCES (this process may not connect to the
+// socket, but may write the directory).
+TEST(UdsTransportTest, FilesystemSocketKeepsListenerOnPermissionDenied) {
+    if (geteuid() == 0) GTEST_SKIP() << "root bypasses socket permissions";
+    TempSocketDir dir;
+    ASSERT_TRUE(dir.valid());
+    const std::string socket_path = dir.path("sock");
+    int listener = bindRawListener(socket_path, 5);
+    ASSERT_GE(listener, 0);
+    ASSERT_EQ(chmod(socket_path.c_str(), 0), 0);
+
+    UdsAcceptor acceptor(socket_path);
+    acceptor.registerHandler([](UdsConnection &) {});
+    auto start_result = acceptor.start();
+    ASSERT_FALSE(start_result);
+    EXPECT_NE(start_result.error().find("Cannot tell"), std::string::npos)
+        << start_result.error();
+    EXPECT_TRUE(isSocketFile(socket_path));
+
+    ASSERT_EQ(chmod(socket_path.c_str(), 0600), 0);
+    EXPECT_TRUE(UdsConnector(socket_path).connect());
+    close(listener);
+}
+
+// Starters racing for one path: exactly one owns it, and it is reachable.
+TEST(UdsTransportTest, FilesystemSocketOverlappingStartsLeaveOneOwner) {
+    // A handler writing to a client that already left must fail the
+    // assertion below, not kill the test with SIGPIPE.
+    std::signal(SIGPIPE, SIG_IGN);
+    TempSocketDir dir;
+    ASSERT_TRUE(dir.valid());
+    const std::string socket_path = dir.path("sock");
+    constexpr int kStarters = 8;
+
+    for (int round = 0; round < 20; ++round) {
+        std::vector<std::unique_ptr<UdsAcceptor>> acceptors;
+        std::atomic<int> served_by{-1};
+        for (int i = 0; i < kStarters; ++i) {
+            acceptors.push_back(std::make_unique<UdsAcceptor>(
+                socket_path, 0660, std::chrono::milliseconds(50)));
+            acceptors.back()->registerHandler([&served_by, i](UdsConnection &c) {
+                served_by = i;
+                uint8_t ack = 1;
+                c.sendRaw(&ack, sizeof(ack));
+            });
+        }
+        std::atomic<bool> go{false};
+        std::vector<int> ok(kStarters, 0);
+        std::vector<std::thread> threads;
+        for (int i = 0; i < kStarters; ++i) {
+            threads.emplace_back([&, i] {
+                while (!go.load()) std::this_thread::yield();
+                ok[i] = acceptors[i]->start() ? 1 : 0;
+            });
+        }
+        go = true;
+        for (auto &t : threads) t.join();
+
+        int winners = 0, winner = -1;
+        for (int i = 0; i < kStarters; ++i) {
+            if (ok[i]) {
+                ++winners;
+                winner = i;
+            }
+        }
+        ASSERT_EQ(winners, 1) << "round " << round;
+        auto connection = UdsConnector(socket_path).connect();
+        ASSERT_TRUE(connection) << connection.error();
+        uint8_t ack = 0;
+        ASSERT_EQ((*connection)->recvRaw(&ack, sizeof(ack)), 0);
+        EXPECT_EQ(served_by.load(), winner);
+        acceptors.clear();  // stop all
+        EXPECT_FALSE(isSocketFile(socket_path));
+    }
+}
+
+// A stop racing a replacement start: the replacement ends up owning a
+// reachable socket, never one removed by the old acceptor's cleanup.
+TEST(UdsTransportTest, FilesystemSocketStopRacingReplacementStart) {
+    // A handler writing to a client that already left must fail the
+    // assertion below, not kill the test with SIGPIPE.
+    std::signal(SIGPIPE, SIG_IGN);
+    TempSocketDir dir;
+    ASSERT_TRUE(dir.valid());
+    const std::string socket_path = dir.path("sock");
+
+    for (int round = 0; round < 50; ++round) {
+        std::atomic<int> served_by{0};
+        UdsAcceptor old_acceptor(socket_path);
+        old_acceptor.registerHandler([&](UdsConnection &c) {
+            served_by = 1;
+            uint8_t ack = 1;
+            c.sendRaw(&ack, sizeof(ack));
+        });
+        ASSERT_TRUE(old_acceptor.start());
+
+        UdsAcceptor new_acceptor(socket_path, 0660, std::chrono::seconds(5));
+        new_acceptor.registerHandler([&](UdsConnection &c) {
+            served_by = 2;
+            uint8_t ack = 2;
+            c.sendRaw(&ack, sizeof(ack));
+        });
+        bool started = false;
+        std::thread starter([&] { started = bool(new_acceptor.start()); });
+        std::thread stopper([&] { old_acceptor.stop(); });
+        stopper.join();
+        starter.join();
+        ASSERT_TRUE(started) << "round " << round;
+        ASSERT_TRUE(isSocketFile(socket_path)) << "round " << round;
+        auto connection = UdsConnector(socket_path).connect();
+        ASSERT_TRUE(connection) << connection.error();
+        uint8_t ack = 0;
+        ASSERT_EQ((*connection)->recvRaw(&ack, sizeof(ack)), 0);
+        EXPECT_EQ(ack, 2);
+        new_acceptor.stop();
+    }
+}
+
+// A message carrying two descriptors is rejected, and neither leaks.
+TEST(UdsTransportTest, RecvFdClosesExtraDescriptors) {
+    int sv[2];
+    ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv), 0);
+    int a = createTempFd("a");
+    int b = createTempFd("b");
+    ASSERT_GE(a, 0);
+    ASSERT_GE(b, 0);
+
+    uint32_t payload = 7;
+    msghdr msg;
+    memset(&msg, 0, sizeof(msg));
+    iovec iov{&payload, sizeof(payload)};
+    alignas(cmsghdr) char buf[CMSG_SPACE(2 * sizeof(int))];
+    memset(buf, 0, sizeof(buf));
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = buf;
+    msg.msg_controllen = sizeof(buf);
+    cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+    cmsg->cmsg_level = SOL_SOCKET;
+    cmsg->cmsg_type = SCM_RIGHTS;
+    cmsg->cmsg_len = CMSG_LEN(2 * sizeof(int));
+    int fds[2] = {a, b};
+    memcpy(CMSG_DATA(cmsg), fds, sizeof(fds));
+    ASSERT_EQ(sendmsg(sv[0], &msg, 0), static_cast<ssize_t>(sizeof(payload)));
+    close(a);
+    close(b);
+
+    const size_t before = openFdCount();
+    UdsConnection receiver(sv[1]);
+    uint32_t received = 0;
+    EXPECT_EQ(receiver.recvFd(&received, sizeof(received)), -1);
+    EXPECT_EQ(openFdCount(), before);
+    close(sv[0]);
+}
+
+// One descriptor still works, and arrives close-on-exec.
+TEST(UdsTransportTest, RecvFdReturnsSingleDescriptorCloexec) {
+    int sv[2];
+    ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv), 0);
+    int a = createTempFd("only");
+    ASSERT_GE(a, 0);
+    UdsConnection sender(sv[0]);
+    UdsConnection receiver(sv[1]);
+    uint32_t payload = 9;
+    ASSERT_EQ(sender.sendFd(a, &payload, sizeof(payload)), 0);
+    close(a);
+    uint32_t received = 0;
+    int fd = receiver.recvFd(&received, sizeof(received));
+    ASSERT_GE(fd, 0);
+    EXPECT_EQ(received, 9u);
+    EXPECT_EQ(readFdContent(fd), "only");
+    EXPECT_TRUE(fcntl(fd, F_GETFD) & FD_CLOEXEC);
+    close(fd);
 }
 
 TEST(UdsTransportTest, FilesystemSocketRefusesToUnlinkRegularFile) {

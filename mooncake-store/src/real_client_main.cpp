@@ -112,6 +112,12 @@ void RegisterClientRpcService(coro_rpc::coro_rpc_server &server,
     server.register_handler<&RealClient::release_hot_cache>(&real_client);
     server.register_handler<&RealClient::batch_acquire_hot_cache>(&real_client);
     server.register_handler<&RealClient::batch_release_hot_cache>(&real_client);
+    server.register_handler<&RealClient::acquire_hot_cache_checked>(
+        &real_client);
+    server.register_handler<&RealClient::batch_acquire_hot_cache_checked>(
+        &real_client);
+    server.register_handler<&RealClient::release_hot_cache_checked>(
+        &real_client);
     server.register_handler<&RealClient::acquire_buffer_dummy>(&real_client);
     server.register_handler<&RealClient::release_buffer_dummy>(&real_client);
     server.register_handler<&RealClient::batch_acquire_buffer_dummy>(

@@ -114,6 +114,7 @@ bool ShmHelper::is_register_spdk_enabled() {
 ShmHelper::~ShmHelper() { cleanup(); }
 
 bool ShmHelper::cleanup() {
+    std::unique_lock<std::shared_mutex> pin(lifetime_mutex_);
     std::lock_guard<std::mutex> lock(shm_mutex_);
     bool ret = true;
     for (auto& shm : shms_) {
@@ -299,7 +300,14 @@ void* ShmHelper::allocate(size_t size) {
     return base_addr;
 }
 
+std::vector<std::shared_ptr<ShmHelper::ShmSegment>> ShmHelper::snapshot()
+    const {
+    std::lock_guard<std::mutex> lock(shm_mutex_);
+    return shms_;
+}
+
 int ShmHelper::free(void* addr) {
+    std::unique_lock<std::shared_mutex> pin(lifetime_mutex_);
     std::lock_guard<std::mutex> lock(shm_mutex_);
     for (auto it = shms_.begin(); it != shms_.end(); ++it) {
         if ((*it)->base_addr == addr) {

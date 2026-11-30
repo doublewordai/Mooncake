@@ -45,6 +45,7 @@
 #include "rpc_types.h"
 #include "local_hot_cache.h"
 #include "config/client_auto_discovery_config.h"
+#include "config/client_leader_wait_config.h"
 #include "device/accelerator_registry.h"
 #ifdef USE_INTRA_NVLINK
 #include "gpu_vendor/intra_nvlink.h"
@@ -69,7 +70,6 @@ std::optional<size_t> GetTransportRegistrationLimit(
 namespace {
 
 constexpr size_t kObjectChecksumD2HChunkSize = 8 * 1024 * 1024;
-constexpr auto kInitialLeaderReadyTimeout = std::chrono::seconds(30);
 
 class ScopedObjectChecksumBuffer {
    public:
@@ -645,8 +645,25 @@ ErrorCode Client::ConnectToMaster(const std::string& master_server_entry) {
             return coordinator.error();
         }
 
+        const auto ready_timeout =
+            ClientLeaderWaitConfig::FromEnvironment().ready_timeout;
+        // Errors from the backend (etcd restarting, a network blip) are
+        // retried until the same deadline: setup fails only when no master
+        // became ready in time.
+        const auto deadline = std::chrono::steady_clock::now() + ready_timeout;
         auto master_view = ha::ReadCurrentViewOrWaitForReady(
-            *coordinator.value(), kInitialLeaderReadyTimeout);
+            *coordinator.value(), ready_timeout);
+        while (!master_view && std::chrono::steady_clock::now() < deadline) {
+            LOG(WARNING) << "Reading the master view failed ("
+                         << toString(master_view.error()) << "); retrying";
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+            const auto left =
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    deadline - std::chrono::steady_clock::now());
+            if (left <= std::chrono::milliseconds::zero()) break;
+            master_view =
+                ha::ReadCurrentViewOrWaitForReady(*coordinator.value(), left);
+        }
         if (!master_view) {
             LOG(ERROR) << "Failed to discover a ready master view: "
                        << toString(master_view.error());
@@ -656,7 +673,8 @@ ErrorCode Client::ConnectToMaster(const std::string& master_server_entry) {
             // An absent ready view can mean either no elected leader or an
             // elected leader whose endpoint is still hidden during recovery.
             LOG(ERROR) << "No master became ready within "
-                       << kInitialLeaderReadyTimeout.count() << " seconds";
+                       << ready_timeout.count()
+                       << " seconds (MC_STORE_LEADER_READY_TIMEOUT_S)";
             return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
         }
 

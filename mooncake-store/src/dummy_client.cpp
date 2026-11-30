@@ -4,6 +4,7 @@
 #include <ylt/coro_rpc/coro_rpc_client.hpp>
 
 #include <sys/mman.h>  // For shm_open, mmap, munmap
+#include <sys/socket.h>  // For shutdown
 #include <sys/stat.h>  // For S_IRUSR, S_IWUSR
 #include <fcntl.h>     // For O_CREAT, O_RDWR
 #include <unistd.h>    // For ftruncate, close, shm_unlink
@@ -182,6 +183,9 @@ constexpr bool can_invoke_when_disconnected() {
            std::is_same_v<Method,
                           std::remove_reference_t<
                               decltype(&RealClient::is_shm_mapped_internal)>> ||
+           std::is_same_v<Method,
+                          std::remove_reference_t<
+                              decltype(&RealClient::unmap_shm_internal)>> ||
            std::is_same_v<Method,
                           std::remove_reference_t<
                               decltype(&RealClient::ascend_shm_internal)>> ||
@@ -465,34 +469,84 @@ int DummyClient::register_ascend_shm(const ShmHelper::ShmSegment* shm,
 
 int DummyClient::register_shm_via_ipc(const ShmHelper::ShmSegment* shm,
                                       bool is_local) {
-    return register_shm_via_ipc_acked(shm, is_local, nullptr);
+    return register_shm_via_ipc_checked(shm, is_local,
+                                        expected_ipc_instance());
 }
 
-int DummyClient::register_shm_via_ipc_acked(const ShmHelper::ShmSegment* shm,
-                                            bool is_local,
-                                            uint64_t* owner_instance_id) {
-    if (owner_instance_id) *owner_instance_id = 0;
+std::unique_ptr<UdsConnection> DummyClient::open_ipc_connection() {
+    {
+        std::lock_guard<std::mutex> lock(ipc_mutex_);
+        if (ipc_cancelled_) return nullptr;
+    }
+    UdsConnector connector(ipc_socket_path_);
+    auto connection_result = connector.connect();
+    if (!connection_result) {
+        LOG(ERROR) << "Failed to connect IPC socket '" << ipc_socket_path_
+                   << "': " << connection_result.error();
+        return nullptr;
+    }
+    auto connection = std::move(connection_result.value());
+    auto timeout_result = connection->setRecvTimeout(ipc_timeout_);
+    if (!timeout_result) {
+        LOG(ERROR) << timeout_result.error();
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lock(ipc_mutex_);
+    if (ipc_cancelled_) return nullptr;
+    active_ipc_fd_ = connection->fd();
+    return connection;
+}
+
+void DummyClient::close_ipc_connection(
+    std::unique_ptr<UdsConnection>& connection) {
+    // Forget the fd before closing it, so cancel_ipc() never shuts down a
+    // descriptor number that has been reused.
+    {
+        std::lock_guard<std::mutex> lock(ipc_mutex_);
+        if (connection && active_ipc_fd_ == connection->fd()) {
+            active_ipc_fd_ = -1;
+        }
+    }
+    connection.reset();
+}
+
+void DummyClient::cancel_ipc() {
+    std::lock_guard<std::mutex> lock(ipc_mutex_);
+    ipc_cancelled_ = true;
+    if (active_ipc_fd_ >= 0) ::shutdown(active_ipc_fd_, SHUT_RDWR);
+}
+
+void DummyClient::run_test_hook(const char* point) {
+    std::function<void(const char*)> hook;
+    {
+        std::lock_guard<std::mutex> lock(test_hook_mutex_);
+        hook = test_hook_;
+    }
+    if (hook) hook(point);
+}
+
+int DummyClient::register_shm_via_ipc_checked(const ShmHelper::ShmSegment* shm,
+                                              bool is_local,
+                                              uint64_t expected_instance_id) {
     if (shm->fd < 0) {
         LOG(ERROR) << "Invalid shm_fd during IPC registration";
         return -1;
     }
 
-    UdsConnector connector(ipc_socket_path_);
     LOG(INFO) << "Connecting to IPC socket: " << ipc_socket_path_;
-    auto connection_result = connector.connect();
-    if (!connection_result) {
-        LOG(ERROR) << "Failed to connect IPC socket '" << ipc_socket_path_
-                   << "': " << connection_result.error();
-        // This is expected if RealClient is down
-        return -1;
-    }
-    auto connection = std::move(connection_result.value());
+    auto connection = open_ipc_connection();
+    // This is expected if RealClient is down
+    if (!connection) return -1;
+    auto done = [&](int rc) {
+        close_ipc_connection(connection);
+        return rc;
+    };
 
     // Send request type first
     IpcRequestType type = IPC_SHM_REGISTER;
     if (connection->sendRaw(&type, sizeof(type)) < 0) {
         LOG(ERROR) << "Failed to send IPC request type: " << strerror(errno);
-        return -1;
+        return done(-1);
     }
 
     ShmRegisterRequest req;
@@ -506,19 +560,19 @@ int DummyClient::register_shm_via_ipc_acked(const ShmHelper::ShmSegment* shm,
 
     if (connection->sendFd(shm->fd, &req, sizeof(req)) < 0) {
         LOG(ERROR) << "Failed to send FD to RealClient: " << strerror(errno);
-        return -1;
+        return done(-1);
     }
 
     int status = -1;
     if (connection->recvRaw(&status, sizeof(status)) < 0) {
         LOG(ERROR) << "Failed to receive response from RealClient";
-        return -1;
+        return done(-1);
     }
 
     if (status != 0) {
         LOG(ERROR) << "RealClient failed to map shared memory, error code: "
                    << status;
-        return -1;
+        return done(-1);
     }
 
     // A current RealClient follows the status with its instance id; an older
@@ -528,16 +582,71 @@ int DummyClient::register_shm_via_ipc_acked(const ShmHelper::ShmSegment* shm,
         0) {
         acked_instance_id = 0;
     }
-    if (owner_instance_id) *owner_instance_id = acked_instance_id;
+    close_ipc_connection(connection);
+    if (expected_instance_id != 0 &&
+        acked_instance_id != expected_instance_id) {
+        // The IPC peer is not the RealClient this dummy talks RPC to (it was
+        // replaced, or two are live): the memory may be mapped in the wrong
+        // process. Re-registration sorts it out.
+        LOG(ERROR) << "Registration of " << shm->base_addr
+                   << " was acknowledged by RealClient " << std::hex
+                   << acked_instance_id << ", expected " << expected_instance_id
+                   << std::dec;
+        request_reregister(ErrorCode::CLIENT_NOT_FOUND);
+        return -1;
+    }
 
     LOG(INFO) << "Successfully registered SHM via IPC, base: "
               << shm->base_addr;
     return 0;
 }
 
+namespace {
+// The process's set-up DummyClient (see DummyClient::claim_process_slot).
+std::atomic<const void*> g_process_dummy{nullptr};
+}  // namespace
+
+bool DummyClient::claim_process_slot() {
+    const void* expected = nullptr;
+    if (g_process_dummy.compare_exchange_strong(expected, this)) return true;
+    return expected == this;
+}
+
+void DummyClient::release_process_slot() {
+    const void* expected = this;
+    g_process_dummy.compare_exchange_strong(expected, nullptr);
+}
+
 int DummyClient::setup_dummy(size_t mem_pool_size, size_t local_buffer_size,
                              const std::string& server_address,
                              const std::string& ipc_socket_path) {
+    if (!claim_process_slot()) {
+        LOG(ERROR) << "Another DummyClient is already set up in this process; "
+                      "only one is supported (tear it down first)";
+        return -1;
+    }
+    int rc = setup_dummy_impl(mem_pool_size, local_buffer_size, server_address,
+                              ipc_socket_path);
+    if (rc != 0) release_process_slot();
+    return rc;
+}
+
+int DummyClient::setup_dummy_impl(size_t mem_pool_size,
+                                  size_t local_buffer_size,
+                                  const std::string& server_address,
+                                  const std::string& ipc_socket_path) {
+    {
+        std::unique_lock<std::shared_mutex> lock(release_ctx_->mutex);
+        release_ctx_->client = this;
+    }
+    {
+        std::lock_guard<std::mutex> lock(ipc_mutex_);
+        ipc_cancelled_ = false;
+    }
+    if (const char* timeout_env = std::getenv("MC_DUMMY_IPC_TIMEOUT_S")) {
+        const long seconds = std::strtol(timeout_env, nullptr, 10);
+        if (seconds > 0) ipc_timeout_ = std::chrono::seconds(seconds);
+    }
     const char* use_fabric_mem_env =
         std::getenv("ASCEND_ENABLE_USE_FABRIC_MEM");
     if (use_fabric_mem_env && std::string(use_fabric_mem_env) == "1") {
@@ -624,15 +733,24 @@ int DummyClient::setup_dummy(size_t mem_pool_size, size_t local_buffer_size,
 
 int DummyClient::tearDownAll() {
     // Stop the ping thread first: it re-registers segments and swaps the hot
-    // cache mapping, so it must not run while they are torn down.
+    // cache mapping, so it must not run while they are torn down. An IPC
+    // exchange it is blocked in is shut down, so the join is prompt.
     if (ping_running_) {
         ping_running_ = false;
+        cancel_ipc();
         if (ping_thread_.joinable()) {
             ping_thread_.join();
         }
     }
+    cancel_ipc();
 
     unregister_shm();
+    {
+        // Handles that outlive this point release nothing; they keep their
+        // own mappings until they are dropped.
+        std::unique_lock<std::shared_mutex> lock(release_ctx_->mutex);
+        release_ctx_->client = nullptr;
+    }
     {
         // Outstanding allocator-backed handles keep their segment alive;
         // otherwise ~LocalSegment frees it here.
@@ -640,6 +758,7 @@ int DummyClient::tearDownAll() {
         local_segment_.reset();
     }
     set_hot_cache(nullptr);
+    release_process_slot();
 
     connected_.store(false);
     last_ping_healthy_.store(false);
@@ -727,12 +846,16 @@ std::optional<std::function<void()>> DummyClient::allocator_release(
     // only while the segment is still current: once retired, the RealClient
     // that allocated from it has lost this dummy's context (and with it the
     // handle), and a newer one must never see the address.
-    return std::function<void()>([this, dummy_addr, segment]() {
-        if (segment == current_local_segment()) {
-            (void)invoke_rpc<&RealClient::release_buffer_dummy, void>(
-                dummy_addr, client_id_);
-        }
-    });
+    return std::function<void()>(
+        [ctx = release_ctx_, dummy_addr, segment]() {
+            with_live_client(ctx, [&](DummyClient& client) {
+                if (segment == client.current_local_segment()) {
+                    (void)client.invoke_rpc<&RealClient::release_buffer_dummy,
+                                            void>(dummy_addr,
+                                                  client.client_id_);
+                }
+            });
+        });
 }
 
 std::shared_ptr<DummyClient::HotCacheMapping> DummyClient::current_hot_cache()
@@ -1208,6 +1331,8 @@ int DummyClient::register_buffer(void* buffer, size_t size) {
     // it or runs after it is done.
     std::lock_guard<std::mutex> registration_lock(registration_mutex_);
     if (!shm->registered) {
+        // Hold off frees while the fd is in flight.
+        auto pin = shm_helper_->pin_segments();
         if (register_shm_via_ipc(shm.get(), shm->is_local) != 0) {
             LOG(ERROR) << "Failed to implicitly register new SHM via IPC";
             return -1;
@@ -1533,9 +1658,13 @@ std::shared_ptr<BufferHandle> DummyClient::get_buffer(const std::string& key) {
             void* local_ptr = static_cast<uint8_t*>(mapping->base) + offset;
             // The handle keeps the mapping alive, and its release reaches
             // only the RealClient instance that handed out the reference.
-            auto release = [this, key_copy = key, instance_id, mapping]() {
-                (void)invoke_rpc<&RealClient::release_hot_cache_checked, void>(
-                    key_copy, instance_id);
+            auto release = [ctx = release_ctx_, key_copy = key, instance_id,
+                            mapping]() {
+                with_live_client(ctx, [&](DummyClient& client) {
+                    (void)client.invoke_rpc<
+                        &RealClient::release_hot_cache_checked, void>(
+                        key_copy, instance_id);
+                });
             };
             ObserveTransferMetric(TransferOperationKind::kRead, "get_buffer",
                                   size, elapsed_us_since(start_time), false);
@@ -1590,9 +1719,13 @@ std::vector<std::shared_ptr<BufferHandle>> DummyClient::batch_get_buffer(
                     continue;
                 }
                 void* ptr = static_cast<uint8_t*>(mapping->base) + offset;
-                auto release = [this, key = keys[i], instance_id, mapping]() {
-                    (void)invoke_rpc<&RealClient::release_hot_cache_checked,
-                                     void>(key, instance_id);
+                auto release = [ctx = release_ctx_, key = keys[i], instance_id,
+                                mapping]() {
+                    with_live_client(ctx, [&](DummyClient& client) {
+                        (void)client.invoke_rpc<
+                            &RealClient::release_hot_cache_checked, void>(
+                            key, instance_id);
+                    });
                 };
                 results[i] = std::make_shared<BufferHandle>(ptr, size,
                                                             std::move(release));
@@ -2276,38 +2409,57 @@ void DummyClient::request_reregister(ErrorCode error) {
     }
 }
 
-bool DummyClient::reregister_and_restore(bool reason_lost) {
+bool DummyClient::reregister_and_restore() {
     // No registration or unregistration of this dummy's memory runs
     // concurrently with the replay.
     std::lock_guard<std::mutex> registration_lock(registration_mutex_);
 
-    // Which RealClient answers now. Every registration below must reach this
-    // same instance (checked again at the end).
+    // Which RealClient answers now. Every registration below must be
+    // acknowledged by this instance, and it must still answer at the end.
     const auto before = probe_real_instance_id();
     if (before.kind == InstanceIdProbe::Kind::kUnavailable) return false;
     const bool have_ids = before.kind == InstanceIdProbe::Kind::kId;
+    const uint64_t expected = have_ids ? before.id : 0;
+    real_instance_id_.store(expected);
+    instance_id_supported_.store(have_ids);
 
-    // Does it still hold this dummy's context? If not, its buffer allocator
-    // is new, and re-registering the old allocator segment would let it hand
-    // out addresses that pre-restart handles still use: register a fresh
-    // segment instead and retire the old one.
-    auto local = current_local_segment();
-    bool context_lost = reason_lost;
-    if (local) {
-        auto mapped = invoke_rpc<&RealClient::is_shm_mapped_internal, bool>(
-            reinterpret_cast<uint64_t>(local->base), client_id_);
-        if (mapped.has_value()) {
-            context_lost = !mapped.value();
-        } else if (!tls_last_rpc_not_registered) {
-            return false;  // transport failure: try again later
-        }
-        // else: a RealClient without the query; go by the trigger.
-    }
-    if (context_lost && local) {
-        auto fresh = create_local_segment(local->size);
+    // Whatever the reason for recovery, existing memory is never reinstalled
+    // as the RealClient's allocator, and the hot cache mapping is dropped:
+    // handles taken before keep their own mappings, but nothing new is read
+    // through them.
+    set_hot_cache(nullptr);
+
+    // A fresh allocator segment goes first. Registering it starts a new
+    // context on the RealClient (an existing one, with its allocator over
+    // the old segment and its outstanding handles, is dropped), so the
+    // allocator can never hand out an address a handle still uses, whether
+    // the RealClient restarted, forgot this dummy, or never lost it.
+    std::shared_ptr<LocalSegment> fresh;
+    if (auto old = current_local_segment()) {
+        // Drop whatever context this RealClient still holds for us first.
+        // A current RealClient also does this when the fresh segment arrives;
+        // an older one (upstream 0.3.14) would refuse a second allocator
+        // segment in a live context. Missing context: nothing to drop.
+        (void)invoke_rpc<&RealClient::unmap_shm_internal, void>(client_id_);
+        fresh = create_local_segment(old->size);
         if (!fresh) return false;
-        if (auto old_shm = shm_helper_->get_shm(local->base)) {
-            // Never replayed again; freed when its last handle is released.
+        auto fresh_shm = shm_helper_->get_shm(fresh->base);
+        int rc;
+        {
+            auto pin = shm_helper_->pin_segments();
+            rc = globalConfig().ascend_agent_mode
+                     ? register_ascend_shm(fresh_shm.get(), true)
+                     : register_shm_via_ipc_checked(fresh_shm.get(), true,
+                                                    expected);
+        }
+        if (rc != 0) {
+            LOG(WARNING) << "Failed to register a fresh allocator segment "
+                            "during reconnection";
+            return false;  // ~LocalSegment frees it
+        }
+        run_test_hook("after_local_registered");
+        if (auto old_shm = shm_helper_->get_shm(old->base)) {
+            // Never registered again; freed with its last handle.
             old_shm->registered = false;
             old_shm->registered_by = nullptr;
         }
@@ -2315,42 +2467,31 @@ bool DummyClient::reregister_and_restore(bool reason_lost) {
             std::lock_guard<std::mutex> lock(local_segment_mutex_);
             local_segment_ = fresh;
         }
-        LOG(INFO) << "RealClient lost this dummy's context: retired the "
-                     "allocator segment at "
-                  << local->base << ", registering a fresh one at "
-                  << fresh->base;
-        local = std::move(fresh);
+        LOG(INFO) << "Registered a fresh allocator segment at " << fresh->base
+                  << " (retired " << old->base << ")";
     }
 
-    // Replay this dummy's own registrations, from a snapshot, with frees
-    // held off so every fd sent is the segment's own.
+    // Then this dummy's other buffers (the caller's memory, at the same
+    // addresses), from a snapshot, with frees held off.
     bool all_registered = true;
-    std::vector<uint64_t> acked_instances;
     {
         auto pin = shm_helper_->pin_segments();
         for (const auto& shm_ptr : shm_helper_->snapshot()) {
-            if (!shm_ptr->registered || shm_ptr->registered_by != this) {
+            if (!shm_ptr->registered || shm_ptr->registered_by != this ||
+                (fresh && shm_ptr->base_addr == fresh->base)) {
                 continue;
             }
-            if (globalConfig().ascend_agent_mode) {
-                if (register_ascend_shm(shm_ptr.get(), shm_ptr->is_local) !=
-                    0) {
-                    LOG(WARNING) << "Failed to re-register Ascend shared "
-                                    "memory during reconnection";
-                    all_registered = false;
-                    break;
-                }
-                continue;
-            }
-            uint64_t owner = 0;
-            if (register_shm_via_ipc_acked(shm_ptr.get(), shm_ptr->is_local,
-                                           &owner) != 0) {
+            const int rc =
+                globalConfig().ascend_agent_mode
+                    ? register_ascend_shm(shm_ptr.get(), shm_ptr->is_local)
+                    : register_shm_via_ipc_checked(
+                          shm_ptr.get(), shm_ptr->is_local, expected);
+            if (rc != 0) {
                 LOG(WARNING) << "Failed to re-register shared memory "
                                 "during reconnection";
                 all_registered = false;
                 break;
             }
-            acked_instances.push_back(owner);
         }
     }
 
@@ -2379,39 +2520,34 @@ bool DummyClient::reregister_and_restore(bool reason_lost) {
         return false;
     }
 
-    // The same RealClient answered before and after, and acknowledged every
-    // registration: none landed on an instance that came and went meanwhile.
+    // The context the fresh segment started must still be there: had the
+    // RealClient dropped it meanwhile (TTL expiry), the buffers registered
+    // after it would sit in a context without an allocator. Replay again.
+    if (fresh) {
+        auto mapped = invoke_rpc<&RealClient::is_shm_mapped_internal, bool>(
+            reinterpret_cast<uint64_t>(fresh->base), client_id_);
+        if (mapped.has_value() && !mapped.value()) {
+            LOG(WARNING) << "RealClient dropped this dummy's context during "
+                            "re-registration; re-registering again";
+            return false;
+        }
+        if (!mapped.has_value() && !tls_last_rpc_not_registered) return false;
+    }
+
+    // The same RealClient answered before and after (each acknowledgement
+    // was checked against it above).
     const auto after = probe_real_instance_id();
     if (after.kind != before.kind || after.id != before.id) {
         LOG(WARNING) << "RealClient changed during re-registration; "
                         "re-registering again";
         return false;
     }
-    if (have_ids) {
-        for (uint64_t owner : acked_instances) {
-            if (owner != before.id) {
-                LOG(WARNING) << "A registration was acknowledged by RealClient "
-                             << std::hex << owner << ", not " << before.id
-                             << std::dec << "; re-registering again";
-                return false;
-            }
-        }
-    }
     LOG(INFO) << "Re-registered all shared memorys successfully";
 
-    // The hot cache is used only with an instance id to check reads against,
-    // and is re-mapped whenever the instance differs from the mapping's.
-    if (have_ids) {
-        auto mapping = current_hot_cache();
-        if (!mapping || mapping->owner_instance_id != before.id) {
-            set_hot_cache(request_hot_cache_mapping(before.id));
-        }
-    } else {
-        set_hot_cache(nullptr);
-    }
+    // The hot cache is used only with an instance id: the fd's own id is
+    // checked, and every read is checked against it.
+    if (have_ids) set_hot_cache(request_hot_cache_mapping(before.id));
 
-    real_instance_id_.store(have_ids ? before.id : 0);
-    instance_id_supported_.store(have_ids);
     reregister_requested_.store(false);
     LOG(INFO) << "RPC connection restored";
     connected_.store(true);
@@ -2427,9 +2563,9 @@ void DummyClient::ping_thread_main() {
 
     int ping_fail_count = 0;
 
-    auto reconnect = [&](bool reason_lost) {
+    auto reconnect = [&]() {
         while (ping_running_) {
-            if (reregister_and_restore(reason_lost)) {
+            if (reregister_and_restore()) {
                 ping_fail_count = 0;
                 return;
             }
@@ -2452,7 +2588,6 @@ void DummyClient::ping_thread_main() {
         // RealClient replaced by an older build (no id) or a newer one (an
         // id where there was none) is noticed too.
         bool instance_changed = false;
-        bool known_lost = false;
         if (healthy) {
             const auto probe = probe_real_instance_id();
             const bool had_id = instance_id_supported_.load();
@@ -2463,7 +2598,6 @@ void DummyClient::ping_thread_main() {
                 case InstanceIdProbe::Kind::kId:
                     if (!had_id || probe.id != real_instance_id_.load()) {
                         instance_changed = true;
-                        known_lost = had_id;
                         LOG(ERROR) << "RealClient instance changed ("
                                    << std::hex
                                    << (had_id ? real_instance_id_.load() : 0)
@@ -2474,7 +2608,6 @@ void DummyClient::ping_thread_main() {
                 case InstanceIdProbe::Kind::kUnsupported:
                     if (had_id) {
                         instance_changed = true;
-                        known_lost = true;
                         LOG(ERROR) << "RealClient replaced by a build without "
                                       "instance ids, re-registering shared "
                                       "memory";
@@ -2491,7 +2624,7 @@ void DummyClient::ping_thread_main() {
         if (instance_changed || unknown_client) {
             connected_.store(false);
             last_ping_healthy_.store(false);
-            reconnect(known_lost || unknown_client);
+            reconnect();
             continue;
         }
 
@@ -2517,9 +2650,7 @@ void DummyClient::ping_thread_main() {
         if (ping_fail_count >= max_ping_fail_count) {
             connected_.store(false);
             LOG(ERROR) << "RealClient lost, entering reconnection loop...";
-            // Unknown whether the RealClient kept this dummy's context;
-            // re-registration asks it.
-            reconnect(/*reason_lost=*/false);
+            reconnect();
         } else {
             std::this_thread::sleep_for(
                 std::chrono::milliseconds(fail_ping_interval_ms));
@@ -2536,63 +2667,58 @@ int DummyClient::health_check() {
 
 std::shared_ptr<DummyClient::HotCacheMapping>
 DummyClient::request_hot_cache_mapping(uint64_t owner_instance_id) {
-    UdsConnector connector(ipc_socket_path_);
-    auto connection_result = connector.connect();
-    if (!connection_result) {
-        LOG(ERROR) << "Failed to connect IPC socket '" << ipc_socket_path_
-                   << "': " << connection_result.error();
+    auto connection = open_ipc_connection();
+    if (!connection) return nullptr;
+    auto fail = [&]() -> std::shared_ptr<HotCacheMapping> {
+        close_ipc_connection(connection);
         return nullptr;
-    }
-    auto connection = std::move(connection_result.value());
+    };
 
-    // Send request type
-    IpcRequestType type = IPC_SHM_FD_REQUEST;
+    // V2: the response names the RealClient instance whose segment the fd
+    // is. An older RealClient doesn't know the request and closes.
+    IpcRequestType type = IPC_SHM_FD_REQUEST_V2;
     if (connection->sendRaw(&type, sizeof(type)) < 0) {
         LOG(ERROR) << "Failed to send IPC request type";
-        return nullptr;
+        return fail();
     }
 
-    // Send payload
     ShmFdRequest req;
     req.client_id_first = client_id_.first;
     req.client_id_second = client_id_.second;
     req.segment_type = SHM_SEG_HOT_CACHE;
     if (connection->sendRaw(&req, sizeof(req)) < 0) {
         LOG(ERROR) << "Failed to send ShmFdRequest";
-        return nullptr;
+        return fail();
     }
 
-    // Receive fd + response
-    ShmFdResponse resp;
+    ShmFdResponseV2 resp{};
+    resp.status = -1;
     int fd = connection->recvFd(&resp, sizeof(resp));
-
+    close_ipc_connection(connection);
     if (fd < 0 || resp.status != 0) {
-        LOG(ERROR) << "Failed to receive hot cache fd, status=" << resp.status;
+        LOG(INFO) << "Hot cache fd not available, status=" << resp.status;
         if (fd >= 0) close(fd);
         return nullptr;
     }
-
     auto mapping = std::make_shared<HotCacheMapping>();
-    mapping->fd = fd;
-    // mmap the received fd
+    mapping->fd = fd;  // closed by ~HotCacheMapping
+    // Offsets the RPC peer hands out index its own segment only: the fd must
+    // come from that very instance.
+    if (resp.instance_id != owner_instance_id) {
+        LOG(WARNING) << "Hot cache fd came from RealClient " << std::hex
+                     << resp.instance_id << ", not " << owner_instance_id
+                     << std::dec << "; not using it";
+        return nullptr;
+    }
+
     void* base = mmap(nullptr, resp.shm_size, PROT_READ, MAP_SHARED, fd, 0);
     if (base == MAP_FAILED) {
         LOG(ERROR) << "Failed to mmap hot cache shm: " << strerror(errno);
-        return nullptr;  // ~HotCacheMapping closes fd
+        return nullptr;
     }
     mapping->base = base;
     mapping->size = resp.shm_size;
     mapping->owner_instance_id = owner_instance_id;
-
-    // The fd must be the segment of the instance the caller saw before the
-    // request: if another RealClient answered, offsets it hands out would
-    // not index this mapping.
-    auto after = fetch_real_instance_id();
-    if (!after || *after != owner_instance_id) {
-        LOG(WARNING) << "RealClient changed while mapping its hot cache; "
-                        "not using it";
-        return nullptr;
-    }
     LOG(INFO) << "Hot cache shm mapped at " << base
               << ", size=" << resp.shm_size << ", RealClient " << std::hex
               << owner_instance_id << std::dec;

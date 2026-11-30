@@ -3,6 +3,7 @@
 #include "common/result.h"
 
 #include <atomic>
+#include <chrono>
 #include <functional>
 #include <optional>
 #include <csignal>
@@ -16,6 +17,7 @@
 #include "pyclient.h"
 #include "store_rpc_client_io_context.h"
 #include "shm_helper.h"
+#include "uds_transport.h"
 #include <memory>
 
 namespace mooncake {
@@ -215,6 +217,20 @@ class DummyClient : public PyClient {
     int health_check() override;
 
     const UUID &client_id() const { return client_id_; }
+
+    // Test only: called with a step name at fixed points of re-registration
+    // ("after_local_registered": the fresh allocator segment is registered,
+    // the other buffers not yet), so a test can change the RealClient's state
+    // at exactly that point.
+    void set_test_hook_for_testing(std::function<void(const char *)> hook) {
+        std::lock_guard<std::mutex> lock(test_hook_mutex_);
+        test_hook_ = std::move(hook);
+    }
+    // Test only: re-register as if the RealClient had answered
+    // CLIENT_NOT_FOUND, while its context is in fact intact.
+    void request_reregister_for_testing() {
+        reregister_requested_.store(true);
+    }
     // Base of the segment the RealClient's buffer allocator for this dummy
     // uses (nullptr without a local buffer). Changes when re-registration
     // retires it.
@@ -373,6 +389,48 @@ class DummyClient : public PyClient {
         size_t size = 0;
         ~LocalSegment();
     };
+
+    // What a BufferHandle's release callback reaches the client through.
+    // Handles can outlive the DummyClient (Python keeps them after dropping
+    // the store); tearDownAll() clears `client` under the exclusive lock, so a
+    // later release does nothing, while the handle still holds its mapping.
+    struct ReleaseContext {
+        std::shared_mutex mutex;
+        DummyClient *client = nullptr;
+    };
+    std::shared_ptr<ReleaseContext> release_ctx_ =
+        std::make_shared<ReleaseContext>();
+    template <typename Fn>
+    static void with_live_client(const std::shared_ptr<ReleaseContext> &ctx,
+                                 Fn &&fn) {
+        std::shared_lock<std::shared_mutex> lock(ctx->mutex);
+        if (ctx->client) fn(*ctx->client);
+    }
+
+    // IPC exchanges with the RealClient have a receive deadline, and
+    // tearDownAll() shuts the one in progress down, so a stalled peer can
+    // neither block teardown nor hold segment frees indefinitely.
+    std::mutex ipc_mutex_;
+    int active_ipc_fd_ = -1;      // guarded by ipc_mutex_
+    bool ipc_cancelled_ = false;  // guarded by ipc_mutex_
+    std::chrono::seconds ipc_timeout_{120};
+    std::unique_ptr<UdsConnection> open_ipc_connection();
+    void close_ipc_connection(std::unique_ptr<UdsConnection> &connection);
+    void cancel_ipc();
+
+    std::mutex test_hook_mutex_;
+    std::function<void(const char *)> test_hook_;
+    void run_test_hook(const char *point);
+
+    // One DummyClient per process may be set up at a time: re-registration
+    // works from the process-wide ShmHelper registry and assumes every
+    // registered segment is its own. Our engines run one per process (each
+    // SGLang or vLLM rank is its own process).
+    bool claim_process_slot();
+    void release_process_slot();
+    int setup_dummy_impl(size_t mem_pool_size, size_t local_buffer_size,
+                         const std::string &server_address,
+                         const std::string &ipc_socket_path);
     mutable std::mutex local_segment_mutex_;
     std::shared_ptr<LocalSegment> local_segment_;
     std::shared_ptr<LocalSegment> current_local_segment() const;
@@ -407,10 +465,17 @@ class DummyClient : public PyClient {
     // Serializes re-registration with this dummy's own shared-memory
     // registration and unregistration.
     std::mutex registration_mutex_;
-    // IPC registration; *owner_instance_id is set from the RealClient's
-    // acknowledgement (0 when it doesn't send one, i.e. an older build).
-    int register_shm_via_ipc_acked(const ShmHelper::ShmSegment *shm,
-                                   bool is_local, uint64_t *owner_instance_id);
+    // IPC registration that succeeds only if the acknowledging RealClient is
+    // instance `expected_instance_id` (unchecked when 0: a RealClient without
+    // instance ids). A mismatch also requests re-registration.
+    int register_shm_via_ipc_checked(const ShmHelper::ShmSegment *shm,
+                                     bool is_local,
+                                     uint64_t expected_instance_id);
+    // The instance registrations must be acknowledged by: the current one
+    // when it reports ids, else 0.
+    uint64_t expected_ipc_instance() const {
+        return instance_id_supported_.load() ? real_instance_id_.load() : 0;
+    }
 
     // For high availability
     std::thread ping_thread_;
@@ -436,9 +501,7 @@ class DummyClient : public PyClient {
     InstanceIdProbe probe_real_instance_id();
     std::optional<uint64_t> fetch_real_instance_id();
     void request_reregister(ErrorCode error);
-    // reason_lost: the trigger already shows the RealClient lost this
-    // dummy's context (a new instance, or CLIENT_NOT_FOUND).
-    bool reregister_and_restore(bool reason_lost);
+    bool reregister_and_restore();
 
 #if defined(USE_ASCEND_DIRECT)
     mutable std::mutex external_fabric_registration_mutex_;

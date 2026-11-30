@@ -278,6 +278,23 @@ TEST_F(RpcAuthTest, UnknownWireVersionIsRefused) {
     EXPECT_EQ(store.puts.load(), 1);
 }
 
+// RDMA RPC cannot carry server-bound tags (an ib socket's local endpoint is
+// a QP number, not the port): secure mode refuses it at start.
+TEST_F(RpcAuthTest, RdmaRpcIsRefusedAtStart) {
+    EXPECT_DEATH(
+        {
+            setenv("MC_RPC_PROTOCOL", "rdma", 1);
+            secure::RpcAuthEnabledForServer();
+        },
+        "MC_RPC_PROTOCOL=rdma");
+    EXPECT_DEATH(
+        {
+            setenv("MC_RPC_PROTOCOL", "rdma", 1);
+            secure::RpcAuthEnabled();
+        },
+        "MC_RPC_PROTOCOL=rdma");
+}
+
 TEST(RpcServerIdTest, ClientsNameTheServerTheyDialed) {
     EXPECT_EQ("127.0.0.1:50051",
               secure::RpcServerIdForTarget("127.0.0.1", "50051"));

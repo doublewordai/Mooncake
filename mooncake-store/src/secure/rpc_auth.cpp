@@ -135,10 +135,35 @@ std::string Sha256::Final() {
     return out;
 }
 
-bool RpcAuthEnabled() { return ca::Enabled(); }
+namespace {
+
+// Secure mode authenticates coro_rpc over TCP only: over RDMA (YLT's ib
+// socket) a connection's local endpoint is {address, QP number}, not the
+// listening port, so no request could name its server (RpcServerId). Fail
+// at start rather than refuse every call.
+void RefuseRdmaRpc() {
+    static const bool rdma = [] {
+        const char *v = std::getenv("MC_RPC_PROTOCOL");
+        return v && std::string_view(v) == "rdma";
+    }();
+    if (rdma) {
+        LOG(FATAL) << "Secure mode (MC_SECURE_MODE) does not support "
+                      "MC_RPC_PROTOCOL=rdma: store RPCs are authenticated "
+                      "over TCP only; unset MC_RPC_PROTOCOL";
+    }
+}
+
+}  // namespace
+
+bool RpcAuthEnabled() {
+    if (!ca::Enabled()) return false;
+    RefuseRdmaRpc();
+    return true;
+}
 
 bool RpcAuthEnabledForServer() {
     if (!ca::Enabled()) return false;
+    RefuseRdmaRpc();
     if (!ca::Ready()) {
         LOG(FATAL) << "Secure mode (MC_SECURE_MODE) is on but has no usable "
                       "key ("

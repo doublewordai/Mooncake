@@ -235,6 +235,10 @@ interval, and per push or store call at `VLOG(1)`. The settings are in
   ([`mooncake-store/include/secure/entry_guard.h`](../../../mooncake-store/include/secure/entry_guard.h)).
 - Store RPCs and handshakes without a valid, fresh, unreplayed tag (answered
   with code 401 / dropped).
+- RPC over RDMA (`MC_RPC_PROTOCOL=rdma`): a process in secure mode exits at
+  its first RPC registration or call. Over YLT's ib sockets a connection's
+  local endpoint is a QP number, not the listening port, so a request could
+  not name the server it is for.
 
 The master's admin and metrics HTTP server (`--metrics_port`: `/metrics`,
 key and segment queries, `remove_all`, drain jobs, tenant quotas) is not

@@ -187,6 +187,9 @@ constexpr bool can_invoke_when_disconnected() {
                           std::remove_reference_t<
                               decltype(&RealClient::unmap_shm_internal)>> ||
            std::is_same_v<Method,
+                          std::remove_reference_t<decltype(
+                              &RealClient::ascend_unmap_shm_internal)>> ||
+           std::is_same_v<Method,
                           std::remove_reference_t<
                               decltype(&RealClient::ascend_shm_internal)>> ||
            std::is_same_v<Method,
@@ -202,6 +205,10 @@ tl::expected<ReturnType, ErrorCode> DummyClient::invoke_rpc(Args&&... args) {
         return tl::make_unexpected(ErrorCode::RPC_FAIL);
     }
     auto pool = client_accessor_.GetClientPool();
+    if (!pool) {
+        // Never connected (setup refused or not run): no RealClient to ask.
+        return tl::make_unexpected(ErrorCode::RPC_FAIL);
+    }
 
     if constexpr (!can_invoke_when_disconnected<ServiceMethod>()) {
         if (!connected_.load()) {
@@ -251,6 +258,10 @@ std::vector<tl::expected<ResultType, ErrorCode>> DummyClient::invoke_batch_rpc(
             input_size, tl::make_unexpected(ErrorCode::RPC_FAIL));
     }
     auto pool = client_accessor_.GetClientPool();
+    if (!pool) {
+        return std::vector<tl::expected<ResultType, ErrorCode>>(
+            input_size, tl::make_unexpected(ErrorCode::RPC_FAIL));
+    }
     if (!connected_.load()) {
         LOG(ERROR) << "Dummy Client not connected";
         std::vector<tl::expected<ResultType, ErrorCode>> error_results;
@@ -658,6 +669,7 @@ int DummyClient::setup_dummy_impl(size_t mem_pool_size,
         LOG(ERROR) << "Failed to connect to real client";
         return -1;
     }
+    session_established_.store(true);
     const auto instance = probe_real_instance_id();
     if (instance.kind == InstanceIdProbe::Kind::kId) {
         real_instance_id_.store(instance.id);
@@ -744,7 +756,7 @@ int DummyClient::tearDownAll() {
     }
     cancel_ipc();
 
-    unregister_shm();
+    if (session_established_.exchange(false)) unregister_shm();
     {
         // Handles that outlive this point release nothing; they keep their
         // own mappings until they are dropped.
@@ -758,6 +770,18 @@ int DummyClient::tearDownAll() {
         local_segment_.reset();
     }
     set_hot_cache(nullptr);
+    // The caller's buffers outlive this dummy: drop its claim on them, so a
+    // later dummy in this process registers them again (for its own client
+    // id) instead of taking them for registered.
+    if (shm_helper_) {
+        std::lock_guard<std::mutex> registration_lock(registration_mutex_);
+        for (const auto& shm : shm_helper_->snapshot()) {
+            if (shm->registered_by == this) {
+                shm->registered = false;
+                shm->registered_by = nullptr;
+            }
+        }
+    }
     release_process_slot();
 
     connected_.store(false);
@@ -2440,7 +2464,20 @@ bool DummyClient::reregister_and_restore() {
         // A current RealClient also does this when the fresh segment arrives;
         // an older one (upstream 0.3.14) would refuse a second allocator
         // segment in a live context. Missing context: nothing to drop.
-        (void)invoke_rpc<&RealClient::unmap_shm_internal, void>(client_id_);
+        // With the teardown the mapping mode needs (Ascend device mappings or
+        // POSIX shm). INVALID_PARAMS: no context, nothing to drop. Any other
+        // failure leaves the old context in an unknown state: retry later.
+        auto dropped =
+            globalConfig().ascend_agent_mode
+                ? invoke_rpc<&RealClient::ascend_unmap_shm_internal, void>(
+                      client_id_)
+                : invoke_rpc<&RealClient::unmap_shm_internal, void>(client_id_);
+        if (!dropped && dropped.error() != ErrorCode::INVALID_PARAMS) {
+            LOG(WARNING) << "Could not drop this dummy's context on the "
+                            "RealClient ("
+                         << toString(dropped.error()) << "); retrying";
+            return false;
+        }
         fresh = create_local_segment(old->size);
         if (!fresh) return false;
         auto fresh_shm = shm_helper_->get_shm(fresh->base);

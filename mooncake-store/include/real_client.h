@@ -961,6 +961,11 @@ class RealClient : public PyClient {
     void set_hot_cache_fd_instance_id_for_testing(uint64_t id) {
         hot_cache_fd_instance_id_override_.store(id);
     }
+    // Test only: every IPC registration takes at least this long (as
+    // pinning a large buffer for RDMA does), while holding its lease.
+    void set_ipc_registration_delay_for_testing(std::chrono::milliseconds d) {
+        ipc_registration_delay_ms_.store(d.count());
+    }
 
     async_simple::coro::Lazy<
         tl::expected<BatchGetOffloadObjectResponse, ErrorCode>>
@@ -1389,6 +1394,21 @@ class RealClient : public PyClient {
         return override_id != 0 ? override_id : instance_id_;
     }
     std::atomic<uint64_t> ipc_instance_id_override_{0};
+    std::atomic<int64_t> ipc_registration_delay_ms_{0};
+    // Registration leases: a dummy registering memory sends no pings (its
+    // ping thread is the one registering), and registering a large buffer
+    // for RDMA can take longer than the client TTL. The expiry monitor
+    // neither expires a client with a registration in progress nor one whose
+    // last registration ended less than a TTL ago. Decisions and the unmap
+    // they lead to are made under this mutex.
+    std::mutex registration_lease_mutex_;
+    std::unordered_map<UUID, int, boost::hash<UUID>> active_registrations_;
+    std::unordered_map<UUID, std::chrono::steady_clock::time_point,
+                       boost::hash<UUID>>
+        registration_ended_at_;
+    // Drops a client's whole context with the teardown its mode needs
+    // (Ascend device mappings or POSIX shm), as the expiry monitor does.
+    tl::expected<void, ErrorCode> unmap_client_context(const UUID &client_id);
     std::atomic<uint64_t> hot_cache_fd_instance_id_override_{0};
     // A dummy registering a local buffer at a new address starts a new
     // context: true when this client's context already has an allocator over

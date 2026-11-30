@@ -418,6 +418,11 @@ class DummyClient : public PyClient {
     void close_ipc_connection(std::unique_ptr<UdsConnection> &connection);
     void cancel_ipc();
 
+    // Set once setup_dummy has connected to a RealClient: tearDownAll asks
+    // the RealClient to clean up only then (a refused or never-set-up dummy
+    // has no RPC pool and nothing remote to clean up).
+    std::atomic<bool> session_established_{false};
+
     std::mutex test_hook_mutex_;
     std::function<void(const char *)> test_hook_;
     void run_test_hook(const char *point);

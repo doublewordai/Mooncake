@@ -11,6 +11,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <optional>
 #include <string>
@@ -113,6 +114,13 @@ class DummyClientRestartTest : public ::testing::Test {
         rpc_server_->register_handler<&RealClient::batch_acquire_buffer_dummy>(
             &rc);
         rpc_server_->register_handler<&RealClient::allocate_buffer_dummy>(&rc);
+        rpc_server_->register_handler<&RealClient::batch_put_from_dummy_helper>(
+            &rc);
+        rpc_server_->register_handler<&RealClient::get_into_range_shm_helper>(
+            &rc);
+        rpc_server_
+            ->register_handler<&RealClient::unregister_shm_buffer_internal>(
+                &rc);
         auto ec = rpc_server_->async_start();
         if (ec.hasResult()) return false;
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
@@ -425,23 +433,106 @@ TEST_F(DummyClientRestartTest, ReplacementByOlderAndNewerBuildRecovers) {
 }
 
 // Only one DummyClient may be set up per process: a second is refused with
-// a clear error, and works once the first is torn down.
-TEST_F(DummyClientRestartTest, SecondDummyInProcessIsRefused) {
+// a clear error, and destroying the refused object is safe and leaves the
+// first one serving.
+TEST_F(DummyClientRestartTest, SecondDummyInProcessIsRefusedAndSafeToDestroy) {
     ASSERT_TRUE(SetupStack(/*with_instance_id=*/true));
-    second_dummy_ = std::make_shared<DummyClient>();
     const std::string rpc = "127.0.0.1:" + std::to_string(rpc_port_);
-    EXPECT_NE(second_dummy_->setup_dummy(kPoolSize, kLocalBufSize, rpc,
-                                         ipc_path_),
-              0);
-    // The first is unaffected.
-    EXPECT_EQ(Put("first-still-works"), 0);
+    {
+        auto refused = std::make_shared<DummyClient>();
+        EXPECT_NE(refused->setup_dummy(kPoolSize, kLocalBufSize, rpc,
+                                       ipc_path_),
+                  0);
+        // Destroyed here, never having connected.
+    }
+    for (int i = 0; i < 5; ++i) {
+        EXPECT_EQ(Put("first-still-works-" + std::to_string(i)), 0);
+    }
+    auto handle = dummy_client_->get_buffer("first-still-works-0");
+    ASSERT_NE(handle, nullptr);
+}
+
+// Dummies set up one after the other in a process: a caller-owned buffer the
+// first registered must be registered again, for the second's client id,
+// and work for transfers.
+TEST_F(DummyClientRestartTest, SequentialDummiesReRegisterCallerBuffers) {
+    ASSERT_TRUE(SetupStack(/*with_instance_id=*/true));
+    const std::string rpc = "127.0.0.1:" + std::to_string(rpc_port_);
+    constexpr size_t kSize = 1 * kMB;
+    void *buffer = reinterpret_cast<void *>(
+        dummy_client_->alloc_from_mem_pool(kSize));
+    ASSERT_NE(buffer, nullptr);
+    ASSERT_EQ(dummy_client_->register_buffer(buffer, kSize), 0);
+    memset(buffer, 'p', kSize);
+    ASSERT_EQ(dummy_client_->put_from("seq-1", buffer, kSize), 0);
 
     dummy_client_->tearDownAll();
     dummy_client_.reset();
+
+    second_dummy_ = std::make_shared<DummyClient>();
     ASSERT_EQ(second_dummy_->setup_dummy(kPoolSize, kLocalBufSize, rpc,
                                          ipc_path_),
               0);
-    EXPECT_EQ(PutFill(*second_dummy_, "second-after", 4096, 's'), 0);
+    ASSERT_EQ(second_dummy_->register_buffer(buffer, kSize), 0);
+    auto mapped = real_client_->is_shm_mapped_internal(
+        reinterpret_cast<uint64_t>(buffer), second_dummy_->client_id());
+    ASSERT_TRUE(mapped.has_value());
+    EXPECT_TRUE(mapped.value())
+        << "the buffer was taken for registered without sending its fd";
+
+    memset(buffer, 0, kSize);
+    EXPECT_EQ(second_dummy_->get_into("seq-1", buffer, kSize),
+              static_cast<int64_t>(kSize));
+    EXPECT_EQ(static_cast<const char *>(buffer)[0], 'p');
+    EXPECT_EQ(static_cast<const char *>(buffer)[kSize - 1], 'p');
+    memset(buffer, 'q', kSize);
+    EXPECT_EQ(second_dummy_->put_from("seq-2", buffer, kSize), 0);
+}
+
+// Registering memory can take longer than the RealClient's client TTL (10 s)
+// when it pins a large buffer for RDMA, and a re-registering dummy sends no
+// pings meanwhile. With the expiry monitor on, a replay of two registrations
+// of 7 s each must still complete, instead of the monitor dropping the
+// context half way and the replay starting over forever.
+TEST_F(DummyClientRestartTest, SlowRegistrationOutlivesTheLease) {
+    ASSERT_TRUE(SetupStack(/*with_instance_id=*/true));
+    ASSERT_EQ(real_client_->start_dummy_client_monitor(), 0);
+    constexpr size_t kSize = 1 * kMB;
+    void *buffer = reinterpret_cast<void *>(
+        dummy_client_->alloc_from_mem_pool(kSize));
+    ASSERT_NE(buffer, nullptr);
+    ASSERT_EQ(dummy_client_->register_buffer(buffer, kSize), 0);
+    ASSERT_EQ(Put("lease-before"), 0);
+    void *old_base = dummy_client_->local_buffer_base();
+
+    real_client_->set_ipc_registration_delay_for_testing(
+        std::chrono::milliseconds(7000));
+    dummy_client_->request_reregister_for_testing();
+    const double recovered = SecondsUntil(
+        [&] {
+            return dummy_client_->local_buffer_base() != old_base &&
+                   Put("lease-after") == 0;
+        },
+        60.0);
+    real_client_->set_ipc_registration_delay_for_testing(
+        std::chrono::milliseconds(0));
+    ASSERT_GE(recovered, 0) << "replay never completed under the lease";
+    EXPECT_GE(recovered, 14.0) << "the delay did not apply";
+
+    const UUID id = dummy_client_->client_id();
+    EXPECT_TRUE(real_client_
+                    ->is_shm_mapped_internal(
+                        reinterpret_cast<uint64_t>(
+                            dummy_client_->local_buffer_base()),
+                        id)
+                    .value_or(false));
+    EXPECT_TRUE(real_client_
+                    ->is_shm_mapped_internal(
+                        reinterpret_cast<uint64_t>(buffer), id)
+                    .value_or(false));
+    // And it stays: pings keep the lease alive afterwards.
+    std::this_thread::sleep_for(std::chrono::seconds(12));
+    EXPECT_EQ(Put("lease-later"), 0);
 }
 
 // Recovery while the RealClient still holds the context (nothing was lost,

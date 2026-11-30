@@ -8,9 +8,11 @@ not trusted. It has two halves that share one switch and one key:
   `SecurePyClient`): every byte that leaves a process over the transfer engine
   or the store is sealed with an AEAD and verified before use.
 - **Control plane** (`control_auth`, `handshake_auth`, the store's
-  `rpc_auth`): every P2P handshake message and every store coro_rpc request
-  carries an HMAC tag (an RPC's covers its route key and arguments);
-  untagged, forged, stale or replayed messages are refused.
+  `rpc_auth`): every P2P handshake message and every store coro_rpc
+  *request* carries an HMAC tag (an RPC's covers its route key, its
+  arguments and the server it is for); untagged, forged, stale, replayed or
+  misdirected requests are refused. RPC *responses* are not authenticated
+  (see [Threat model and limits](#threat-model-and-limits)).
 
 The code lives in `src/secure/` directories (and `include/secure/`) and is
 compiled only with `-DWITH_SECURE_KV=ON` (needs OpenSSL libcrypto). With the
@@ -102,6 +104,62 @@ a secure build's modules export no secure symbol;
 [`tests/two_module_p2d_test.py`](tests/two_module_p2d_test.py) pushes from a
 process that has loaded both.
 
+## Replay protection
+
+A control-auth tag carries a timestamp and a random nonce; a receiver
+accepts it once (an in-memory replay cache) and only within the skew window
+(`MC_CONTROL_AUTH_MAX_SKEW_MS`, 30 s). Because the cache is in memory, a tag
+made before the receiving process started is refused outright
+(`kPredatesBoot`): a request captured before a master restarted cannot be
+replayed to the restarted one. A store RPC tag also names the server it is
+for (`rpc_auth.h`): `<ip>:<port>` as the client dialed it, so a request to
+one master or peer-snapshot seat cannot be replayed to another that shares
+the key; a client that dials a host name binds to the port only, and
+`MC_SECURE_RPC_BIND_SERVER=0` (for address translation, e.g. a Kubernetes
+Service, where the server sees another address) binds to any server. The
+replay cache holds `MC_CONTROL_AUTH_REPLAY_CAPACITY` tags (2 Mi); when full
+it refuses new tags rather than forget old ones. The master's `/metrics`
+shows `mooncake_control_auth_replay_cache_entries`, `..._capacity` and
+`mooncake_control_auth_refused_total{reason="replayed"|"cache_full"}`. A
+receiver checks a tag's size, magic, timestamp and server before it hashes
+the request's arguments.
+
+The secure push's control channel has its own equivalent: requests are
+sealed for the receiver's segment name and its boot id, a random value the
+receiver draws when it starts and advertises with its control endpoint over
+the authenticated handshake; the receiver refuses a sealed request it has
+seen (per sender sealer, a 4096-message window), and each sender uses a
+sealer of its own per receiver, so that window sees one sender's requests
+numbered densely.
+
+## Opening sealed bytes in memory peers can write
+
+Ciphertext lives in NIC-registered memory a fabric peer may be able to
+write while it is being opened: a store client opens a local replica where
+it lies in its segment, remote ones in staging, and the push opens each
+segment in its receive slot. A generic AES-GCM or ChaCha20-Poly1305
+implementation reads each chunk twice (authenticate, decrypt), so a racing
+writer could have one version authenticated and another decrypted. The host
+AEAD backend therefore copies each piece of ciphertext into a private
+per-thread 64 KiB buffer and decrypts from there: every byte is read once.
+Headers and tags are copied out once before use. (The push's earlier
+whole-segment copy, `MC_SECURE_P2D_RX_COPY`, is gone; opening in place is no
+longer an option.) The copy is an extra sequential pass that cannot overlap
+the decryption on the same core. On a DGX Spark (GB10) it costs about 20% of
+single-thread open throughput (AES-256-GCM 7.8 -> 6.3 GB/s), about 13% of
+the store's 8-thread open (50 -> 43 GB/s) and about 12% of a local secure
+get (39 -> 35 GB/s at 512 MiB); transfers over the network are bound by the
+network, not by opening (TCP: no change; the push: no change, since it
+already made a whole-segment copy before).
+
+## Key use limits
+
+A sealer draws a fresh random salt, and so a fresh HKDF subkey, after 2^32
+seals or 2^40 plaintext bytes under one subkey (and in a forked child), far
+inside AES-GCM's usage bounds for one key. `MC_SECURE_AEAD` must be
+`aes-256-gcm` (default) or `chacha20-poly1305`; anything else is a
+configuration error and secure mode fails closed.
+
 ## Secure push discovery and control limits
 
 A sender finds a receiver's push control endpoint in the receiver's segment
@@ -160,6 +218,37 @@ The master's admin and metrics HTTP server (`--metrics_port`: `/metrics`,
 key and segment queries, `remove_all`, drain jobs, tenant quotas) is not
 authenticated, so in secure mode it binds to loopback only, in the master, the
 HA supervisor and the embedded master alike; `MC_SECURE_ADMIN_BIND` names
-another address. Reach it from inside the pod (`kubectl exec`, or a process
+another address. The store client's HTTP server (health, metrics) is bound
+the same way. Reach them from inside the pod (`kubectl exec`, or a process
 beside the master) or with `kubectl port-forward`, which needs no sidecar
 ([`mooncake-store/src/secure/rpc_auth.h`](../../../mooncake-store/src/secure/rpc_auth.h)).
+
+## Threat model and limits
+
+The adversary is any other user of the fabric: able to send to our
+processes, to read and write fabric-registered memory it can address, and
+to see and alter traffic, but without the key. Secure mode keeps plaintext
+off the fabric and refuses unauthenticated *requests*. What it does not
+(yet) cover:
+
+- **Responses are not authenticated.** Store RPC responses (master to
+  client, and a peer-snapshot seat's `Stat`/`Read` answers) carry no tag. An
+  on-path attacker can forge them: a client can be sent wrong replica
+  locations or metadata (object data stays safe: every object is sealed and
+  bound to its key, so a wrong replica fails to open), and a master
+  restoring a snapshot from a peer checks each chunk only against the CRC32C
+  in the manifest it fetched the same way, so it could restore a forged
+  index (wrong locations and sizes, i.e. misses and failed opens; not
+  plaintext disclosure). The handshake's responses are tagged like its
+  requests.
+- **The handshake hands out rkeys.** A peer that holds the key receives our
+  segment descriptors, rkeys included, and with them fabric access to our
+  registered memory; that memory holds only ciphertext, and nothing is
+  trusted from it without opening it.
+- **Push destinations (confused deputy).** A receiver opens a commit into
+  any of its own local-only registered memory the (authenticated) commit
+  names. Any process holding the key can therefore direct plaintext into
+  any local-only buffer of a decode process, e.g. over another request's KV
+  blocks. Arming specific destinations per transfer is not implemented.
+- **One key for everything.** All processes share one key; a process that
+  is compromised can impersonate any other.

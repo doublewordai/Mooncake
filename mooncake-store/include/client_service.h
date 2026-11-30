@@ -1085,7 +1085,11 @@ class Client {
     std::atomic<bool> segment_desc_publish_pending_{false};
     std::atomic<bool> rpc_meta_publish_pending_{false};
     ErrorCode ConnectMasterEndpoint(const std::string& address);
-    ErrorCode SwitchLeader(const ha::MasterView& target_view);
+    // Moves the client to `target_view`'s master unless it is a stale view
+    // (ha::DecideLeaderViewAction). `switched`, if given, says whether the
+    // client now uses `target_view`.
+    ErrorCode SwitchLeader(const ha::MasterView& target_view,
+                           bool* switched = nullptr);
     void LeaderMonitorThreadMain();
     void StorageHeartbeatThreadMain();
     void TaskPollThreadMain();

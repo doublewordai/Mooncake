@@ -41,10 +41,12 @@ class EtcdLeaderCoordinator final : public LeaderCoordinator {
 
     ErrorCode ReleaseLeadership(const LeadershipSession& session) override;
 
+    // The etcd key holding a cluster's master view.
+    static std::string BuildMasterViewKey(
+        const ClusterNamespace& cluster_namespace);
+
    private:
     static ClusterNamespace ResolveClusterNamespace(
-        const ClusterNamespace& cluster_namespace);
-    static std::string BuildMasterViewKey(
         const ClusterNamespace& cluster_namespace);
     static tl::expected<EtcdLeaseId, ErrorCode> ParseLeaseId(
         const OwnerToken& owner_token);

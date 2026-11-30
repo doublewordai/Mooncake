@@ -1,0 +1,238 @@
+# Test-only: build the dummy-client (filesystem IPC socket, doublewordai/Mooncake#3) release assets for Doubleword's
+# images and publish them as a GitHub PRE-release (never Latest, never PyPI):
+#   - CUDA 13 / py3.12 x86_64 wheel + MOONCAKE_CLIENT overlay tarball (NVIDIA engine images, B200/B300);
+#   - non-CUDA / py3.12 x86_64 wheel, built exactly like PyPI's mooncake-transfer-engine-non-cuda (RDMA included),
+#     for the store image (mooncake_master + mooncake_client);
+#   - ROCm 7.2 x86_64 wheels + overlay tarballs, like PyPI's mooncake-transfer-engine-rocm (AMD MI355X engine images).
+# Version and tag come from .github/dw-dummy-client-release.env. To rebuild from another source (e.g. dw/v0.3.14 after
+# the PR merges) run scripts/dw/rebuild-dummy-client.sh, which merges it into this branch, bumps the env file and
+# pushes. The release job refuses to overwrite an existing tag.
+name: Build dummy-client release (test only)
+on:
+  push:
+    branches: [dw/dummy-client-build]
+  workflow_dispatch: {}
+permissions:
+  contents: read
+concurrency:
+  group: build-dummy-client-release
+  cancel-in-progress: false
+jobs:
+  config:
+    runs-on: ubuntu-22.04
+    outputs:
+      version: ${{ steps.cfg.outputs.version }}
+      tag: ${{ steps.cfg.outputs.tag }}
+      source_ref: ${{ steps.cfg.outputs.source_ref }}
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+    - id: cfg
+      shell: bash
+      run: |
+        set -euo pipefail
+        # shellcheck disable=SC1091
+        . .github/dw-dummy-client-release.env
+        [[ "$TAG" == v*-dw-* ]] || { echo "::error::TAG must look like v<ver>-dw-<name>"; exit 1; }
+        [[ "$VERSION" == *+* ]] || { echo "::error::VERSION must carry a local label (+...)"; exit 1; }
+        { echo "version=$VERSION"; echo "tag=$TAG"; echo "source_ref=$SOURCE_REF"; } >> "$GITHUB_OUTPUT"
+
+  tests:
+    uses: ./.github/workflows/dw-fork-ci.yaml
+
+  wheel-cuda13:
+    needs: config
+    uses: ./.github/workflows/_build-wheel.yaml
+    with:
+      variant: cuda13
+      python-versions: '["3.12"]'
+      artifact-prefix: dw-wheel-cuda13
+      version-override: ${{ needs.config.outputs.version }}
+
+  wheel-non-cuda:
+    needs: config
+    uses: ./.github/workflows/_build-wheel.yaml
+    with:
+      variant: non-cuda
+      python-versions: '["3.12"]'
+      artifact-prefix: dw-wheel-non-cuda
+      version-override: ${{ needs.config.outputs.version }}
+
+  # Same toolchain and CMake flags as release-rocm.yaml, minus publishing.
+  wheel-rocm:
+    needs: config
+    runs-on: ubuntu-22.04
+    container: rocm/dev-ubuntu-22.04:7.2.3-complete
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        python-version: ['3.12']  # every ROCm runtime in dynamo-images (base SBOMs) is Python 3.12
+    env:
+      HIP_BUILD: "1"
+      VERSION: ${{ needs.config.outputs.version }}
+    steps:
+    - name: Install git (pre-checkout)
+      shell: bash
+      run: |
+        export DEBIAN_FRONTEND=noninteractive
+        apt-get update -y
+        apt-get install -y --no-install-recommends git ca-certificates
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+        submodules: recursive
+        persist-credentials: false
+    - name: Mark repository as safe
+      shell: bash
+      run: git config --global --add safe.directory "$GITHUB_WORKSPACE" || true
+    - name: Install toolchain
+      shell: bash
+      run: |
+        set -eo pipefail
+        export DEBIAN_FRONTEND=noninteractive
+        apt-get update -y
+        apt-get install -y --no-install-recommends \
+          git curl ca-certificates build-essential sudo pkg-config ninja-build
+        echo "/opt/rocm/bin" >> "$GITHUB_PATH"
+    - uses: actions/setup-python@v5
+      with:
+        python-version: ${{ matrix.python-version }}
+    - name: Set Python bin
+      shell: bash
+      run: echo "PYTHON_BIN=$(command -v python${{ matrix.python-version }})" >> "$GITHUB_ENV"
+    - name: Install dependencies
+      shell: bash
+      run: |
+        set -eo pipefail
+        bash -x dependencies.sh -y
+        echo "/usr/local/go/bin" >> "$GITHUB_PATH"
+    - name: Patch wheel version
+      shell: bash
+      run: sed -i "s/^version = .*/version = \"$VERSION\"/" mooncake-wheel/pyproject.toml
+    - name: Configure project
+      shell: bash
+      run: |
+        set -eo pipefail
+        export PATH="/opt/rocm/bin:$PATH"
+        rm -rf build && mkdir build && cd build
+        cmake -G Ninja .. \
+          -DUSE_HIP=ON -DUSE_CUDA=OFF -DWITH_EP=OFF \
+          -DENABLE_MULTI_PROTOCOL=ON \
+          -DUSE_HTTP=ON -DUSE_ETCD=ON -DSTORE_USE_ETCD=ON \
+          -DBUILD_UNIT_TESTS=OFF -DENABLE_DEBUG_SYMBOLS=OFF \
+          -DCMAKE_BUILD_TYPE=Release \
+          -DPython3_EXECUTABLE="${PYTHON_BIN}"
+    - name: Build project
+      shell: bash
+      env:
+        MAX_JOBS: "2"
+      run: |
+        set -eo pipefail
+        export PATH="/opt/rocm/bin:$PATH"
+        cd build
+        n=0
+        until cmake --build . -j"${MAX_JOBS}"; do
+          n=$((n+1)); [ "$n" -ge 3 ] && { echo "Build failed after $n attempts"; exit 1; }
+          sleep 15
+        done
+        cmake --install .
+    - id: pytag
+      shell: bash
+      run: echo "tag=$(echo ${{ matrix.python-version }} | tr -d '.')" >> "$GITHUB_OUTPUT"
+    - name: Build Python wheel
+      shell: bash
+      run: |
+        set -eo pipefail
+        export PATH="/opt/rocm/bin:$PATH"
+        export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}:/usr/local/lib"
+        HIP_BUILD=1 PYTHON_VERSION=${{ matrix.python-version }} \
+          OUTPUT_DIR=dist-rocm-py${{ steps.pytag.outputs.tag }} ./scripts/build_wheel.sh
+        ls mooncake-wheel/dist-rocm-py${{ steps.pytag.outputs.tag }}/mooncake_transfer_engine_rocm-*.whl
+    - name: Smoke test the wheel
+      shell: bash
+      run: |
+        set -eo pipefail
+        smoke_venv=$(mktemp -d)
+        "${PYTHON_BIN}" -m venv "$smoke_venv"
+        "$smoke_venv/bin/python" -m pip install --no-deps \
+          mooncake-wheel/dist-rocm-py${{ steps.pytag.outputs.tag }}/*.whl
+        export LD_LIBRARY_PATH="/opt/rocm/lib:/usr/local/lib:${LD_LIBRARY_PATH:-}"
+        "$smoke_venv/bin/python" scripts/e2e/python/verify_rocm_wheel.py
+        site="$("$smoke_venv/bin/python" -c 'import mooncake, os; print(os.path.dirname(mooncake.__file__))')"
+        "$site/mooncake_master" --version
+    - uses: actions/upload-artifact@v4
+      with:
+        name: dw-wheel-rocm-py${{ steps.pytag.outputs.tag }}
+        path: mooncake-wheel/dist-rocm-py${{ steps.pytag.outputs.tag }}/*.whl
+
+  release:
+    needs: [config, tests, wheel-cuda13, wheel-non-cuda, wheel-rocm]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.config.outputs.version }}
+      TAG: ${{ needs.config.outputs.tag }}
+      SOURCE_REF: ${{ needs.config.outputs.source_ref }}
+    steps:
+    - uses: actions/download-artifact@v4
+      with:
+        path: dl
+        pattern: dw-wheel-*
+    - name: Package wheels and overlay tarballs
+      shell: bash
+      run: |
+        set -euo pipefail
+        mkdir -p out
+        find dl -name '*.whl' -exec cp {} out/ \;
+        label="${VERSION#*+}"; base="${VERSION%%+*}"
+        # Overlay tarball: the wheel's mooncake/ package and its auditwheel .libs dir, laid out to unpack into
+        # site-packages over the stock package of the same variant and base version (MOONCAKE_CLIENT layout).
+        for whl in out/*.whl; do
+          name=$(basename "$whl")
+          case "$name" in
+            mooncake_transfer_engine_cuda13-*) kind=cuda13 ;;
+            mooncake_transfer_engine_rocm-*)   kind="rocm-$(echo "$name" | grep -oE 'cp3[0-9]+' | head -1)" ;;
+            *) continue ;;
+          esac
+          d=$(mktemp -d)
+          python3 -m zipfile -e "$whl" "$d"
+          tarball="out/mooncake-${base}-${label}-${kind}-x86_64.tar.gz"
+          (cd "$d" && tar --owner=0 --group=0 --sort=name -czf "$OLDPWD/$tarball" mooncake mooncake_transfer_engine_*.libs)
+          rm -rf "$d"
+        done
+        (cd out && sha256sum * | tee SHA256SUMS)
+    - name: Create the pre-release
+      shell: bash
+      run: |
+        set -euo pipefail
+        if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+          echo "::error::Release $TAG already exists; bump TAG/VERSION in .github/dw-dummy-client-release.env"; exit 1
+        fi
+        run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+        {
+          echo "**Test only. Not for production.**"
+          echo
+          echo "Dummy-client build of doublewordai/Mooncake: a filesystem Unix socket for dummy-client IPC (\`--ipc_socket_path\`, \`MOONCAKE_IPC_SOCKET_PATH\`), re-registration after a fast real-client restart (#3), and the TCP GPU-copy fix (#4). Based on v0.3.14."
+          echo
+          echo "- Version: \`$VERSION\`"
+          echo "- Source: \`$SOURCE_REF\`; built by Actions run [$GITHUB_RUN_ID]($run_url) from \`$GITHUB_REF_NAME\` at \`$GITHUB_SHA\` (the source plus the test-only build workflow). The same run passed the fork's patch tests (\`dw-fork-ci.yaml\`)."
+          echo
+          echo "Assets:"
+          echo "- \`mooncake_transfer_engine_cuda13-*.whl\` and \`mooncake-*-cuda13-x86_64.tar.gz\`: NVIDIA engine images. The tarball unpacks into site-packages over \`mooncake-transfer-engine-cuda13\` **0.3.14** (the model layer's \`MOONCAKE_CLIENT\`)."
+          echo "- \`mooncake_transfer_engine_non_cuda-*.whl\`: the store image (\`mooncake_master\`, \`mooncake_client\`). Same build as PyPI's \`mooncake-transfer-engine-non-cuda\`, RDMA included."
+          echo "- \`mooncake_transfer_engine_rocm-*.whl\` and \`mooncake-*-rocm-cpXY-x86_64.tar.gz\`: AMD engine images. The tarball unpacks over \`mooncake-transfer-engine-rocm\` **0.3.14** for that Python."
+          echo
+          echo "Install a wheel over the stock 0.3.14 package: \`pip install --no-deps --force-reinstall <asset url>\`."
+          echo
+          echo "SHA-256:"
+          echo '```'
+          cat out/SHA256SUMS
+          echo '```'
+        } > notes.md
+        gh release create "$TAG" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --latest=false \
+          --title "test only: dummy client over a filesystem socket ($VERSION)" --notes-file notes.md \
+          out/*.whl out/*.tar.gz out/SHA256SUMS

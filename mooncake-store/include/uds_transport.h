@@ -69,7 +69,15 @@ class UdsAcceptor {
     using Handler = std::function<void(UdsConnection &)>;
 
     // socket_mode is applied with chmod() to filesystem sockets only.
-    explicit UdsAcceptor(std::string socket_name, mode_t socket_mode = 0660);
+    //
+    // A filesystem socket is guarded by an advisory lock on "<path>.lock",
+    // held from before the stale-socket probe until after stop() has removed
+    // the socket, so cooperating acceptors never remove each other's live
+    // socket. start() waits up to lock_timeout for a previous holder (e.g. a
+    // process that is still shutting down) to release it.
+    explicit UdsAcceptor(
+        std::string socket_name, mode_t socket_mode = 0660,
+        std::chrono::milliseconds lock_timeout = std::chrono::seconds(10));
     ~UdsAcceptor();
 
     void registerHandler(Handler handler);
@@ -80,9 +88,15 @@ class UdsAcceptor {
     void acceptLoop();
     void wakeAccept();
     void unlinkBoundSocketFile();
+    tl::expected<void, std::string> acquirePathLock();
+    void releasePathLock();
 
     std::string socket_name_;
     mode_t socket_mode_;
+    std::chrono::milliseconds lock_timeout_;
+    // Open file description holding the flock on "<socket path>.lock";
+    // -1 when not held. The lock file itself is never unlinked.
+    int lock_fd_ = -1;
     // Identity of the socket file this acceptor created, so stop() never
     // unlinks a file that another process has since bound at the same path.
     bool bound_socket_file_ = false;

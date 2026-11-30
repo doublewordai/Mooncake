@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <vector>
 
@@ -38,6 +39,9 @@ class ShmHelper {
         bool registered = false;
         bool spdk_registered = false;
         bool is_local = false;
+        // The DummyClient that registered this segment with a RealClient
+        // (nullptr when none). Re-registration replays only its own.
+        const void *registered_by = nullptr;
     };
 
     static ShmHelper *getInstance();
@@ -52,6 +56,16 @@ class ShmHelper {
 
     const std::vector<std::shared_ptr<ShmSegment>> &get_shms() const {
         return shms_;
+    }
+
+    // A copy of the segment list taken under the lock, safe to iterate while
+    // other threads allocate or free.
+    std::vector<std::shared_ptr<ShmSegment>> snapshot() const;
+
+    // While the returned lock is held, free() blocks, so a segment's fd and
+    // mapping stay valid (e.g. while sending the fd to a RealClient).
+    std::shared_lock<std::shared_mutex> pin_segments() const {
+        return std::shared_lock<std::shared_mutex>(lifetime_mutex_);
     }
 
     bool is_hugepage() const { return use_hugepage_; }
@@ -71,6 +85,8 @@ class ShmHelper {
 
     std::vector<std::shared_ptr<ShmSegment>> shms_;
     static std::mutex shm_mutex_;
+    // Taken exclusively by free(), shared by pin_segments().
+    mutable std::shared_mutex lifetime_mutex_;
     bool use_hugepage_ = false;
     bool register_spdk_ = false;
     // NoF initiator owning this process's registrations of the ShmHelper

@@ -8,9 +8,12 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <utility>
+#include <vector>
 
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -138,8 +141,39 @@ tl::expected<int, std::string> createConnectedSocket(
     return sock_fd;
 }
 
+// Connects to socket_path once and reports the outcome as an errno value: 0
+// when a listener accepted the connection, otherwise the connect() error.
+int probeListener(const std::string &socket_path) {
+    int sock_fd = createCloexecUdsSocket();
+    if (sock_fd < 0) return errno;
+    sockaddr_un addr;
+    socklen_t addr_len = 0;
+    if (!makeFilesystemAddress(socket_path, addr, addr_len)) {
+        ::close(sock_fd);
+        return ENAMETOOLONG;
+    }
+    if (!setSendTimeout(sock_fd, std::chrono::seconds(1))) {
+        int saved_errno = errno;
+        ::close(sock_fd);
+        return saved_errno;
+    }
+    int result = 0;
+    while (::connect(sock_fd, reinterpret_cast<sockaddr *>(&addr), addr_len) <
+           0) {
+        if (errno == EINTR) continue;
+        result = errno;
+        break;
+    }
+    ::close(sock_fd);
+    return result;
+}
+
 // Removes a leftover socket file from a previous run so bind() can succeed.
-// Only socket files are removed, and only when nothing is listening on them.
+// The caller holds the path's lock, so no cooperating acceptor is between
+// bind() and listen() on it. Only a socket file whose connect() is refused
+// (no listener) is removed. Anything else -- a live listener, a full accept
+// backlog (timeout), or a socket this process may not connect to -- is
+// ambiguous and refuses startup rather than risk removing a live endpoint.
 tl::expected<void, std::string> removeStaleSocketFile(
     const std::string &socket_path) {
     struct stat st;
@@ -155,11 +189,16 @@ tl::expected<void, std::string> removeStaleSocketFile(
             socket_path + "'");
     }
 
-    auto probe = createConnectedSocket(socket_path, std::chrono::seconds(1));
-    if (probe) {
-        close(*probe);
+    const int probe_errno = probeListener(socket_path);
+    if (probe_errno == 0) {
         return tl::make_unexpected("UDS socket path '" + socket_path +
                                    "' is in use by another listener");
+    }
+    if (probe_errno != ECONNREFUSED) {
+        return tl::make_unexpected(
+            "Cannot tell whether UDS socket '" + socket_path +
+            "' has a live listener (connect: " + strerror(probe_errno) +
+            "); refusing to replace it");
     }
 
     if (unlink(socket_path.c_str()) < 0 && errno != ENOENT) {
@@ -218,11 +257,17 @@ tl::expected<void, std::string> UdsConnection::setRecvTimeout(
     return {};
 }
 
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
+
+// Sends use MSG_NOSIGNAL: a peer that already closed the connection is a
+// send error here, never a SIGPIPE that kills the process.
 int UdsConnection::sendRaw(const void *data, size_t len) {
     const char *pos = static_cast<const char *>(data);
     size_t remaining = len;
     while (remaining > 0) {
-        ssize_t sent = ::send(fd_, pos, remaining, 0);
+        ssize_t sent = ::send(fd_, pos, remaining, MSG_NOSIGNAL);
         if (sent < 0 && errno == EINTR) continue;
         if (sent <= 0) return -1;
         pos += sent;
@@ -266,7 +311,7 @@ int UdsConnection::sendFd(int fd, void *data, size_t data_len) {
     memcpy(CMSG_DATA(cmsg), &fd, sizeof(int));
 
     while (true) {
-        ssize_t sent = sendmsg(fd_, &msg, 0);
+        ssize_t sent = sendmsg(fd_, &msg, MSG_NOSIGNAL);
         if (sent < 0 && errno == EINTR) continue;
         if (sent < 0) return -1;
         return sent == static_cast<ssize_t>(data_len) ? 0 : -1;
@@ -277,7 +322,11 @@ int UdsConnection::recvFd(void *data, size_t data_len) {
     msghdr msg;
     memset(&msg, 0, sizeof(msg));
     iovec iov;
-    char buf[CMSG_SPACE(sizeof(int))];
+    // Room for several descriptors, so a peer that sends more than one cannot
+    // slip extras past us: every delivered descriptor is collected below and
+    // closed unless the message carries exactly one.
+    constexpr size_t kMaxFds = 16;
+    alignas(cmsghdr) char buf[CMSG_SPACE(sizeof(int) * kMaxFds)];
     memset(buf, 0, sizeof(buf));
 
     iov.iov_base = data;
@@ -290,27 +339,45 @@ int UdsConnection::recvFd(void *data, size_t data_len) {
 
     ssize_t received = 0;
     while (true) {
+#ifdef MSG_CMSG_CLOEXEC
+        received = recvmsg(fd_, &msg, MSG_CMSG_CLOEXEC);
+#else
         received = recvmsg(fd_, &msg, 0);
+#endif
         if (received < 0 && errno == EINTR) continue;
-        if (received <= 0) return -1;
         break;
     }
 
-    cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
-    if (cmsg && cmsg->cmsg_level == SOL_SOCKET &&
-        cmsg->cmsg_type == SCM_RIGHTS) {
-        int received_fd = -1;
-        memcpy(&received_fd, CMSG_DATA(cmsg), sizeof(int));
-        // Even for malformed messages, close any delivered fd instead of
-        // leaking it into this process.
-        if (received != static_cast<ssize_t>(data_len) ||
-            (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC))) {
-            ::close(received_fd);
-            return -1;
+    std::vector<int> fds;
+    if (received > 0) {
+        for (cmsghdr *cmsg = CMSG_FIRSTHDR(&msg); cmsg != nullptr;
+             cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+            if (cmsg->cmsg_level != SOL_SOCKET ||
+                cmsg->cmsg_type != SCM_RIGHTS ||
+                cmsg->cmsg_len < CMSG_LEN(0)) {
+                continue;
+            }
+            const size_t count = (cmsg->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+            for (size_t i = 0; i < count; ++i) {
+                int fd = -1;
+                memcpy(&fd, CMSG_DATA(cmsg) + i * sizeof(int), sizeof(int));
+                if (fd >= 0) fds.push_back(fd);
+            }
         }
-        return received_fd;
     }
-    return -1;
+
+    const bool well_formed =
+        received == static_cast<ssize_t>(data_len) &&
+        !(msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) && fds.size() == 1;
+    if (!well_formed) {
+        // Never leak a delivered descriptor into this process.
+        for (int fd : fds) ::close(fd);
+        return -1;
+    }
+#ifndef MSG_CMSG_CLOEXEC
+    fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+#endif
+    return fds[0];
 }
 
 UdsConnector::UdsConnector(std::string socket_name,
@@ -324,8 +391,11 @@ UdsConnector::connect() {
     return std::make_unique<UdsConnection>(*fd);
 }
 
-UdsAcceptor::UdsAcceptor(std::string socket_name, mode_t socket_mode)
-    : socket_name_(std::move(socket_name)), socket_mode_(socket_mode) {}
+UdsAcceptor::UdsAcceptor(std::string socket_name, mode_t socket_mode,
+                         std::chrono::milliseconds lock_timeout)
+    : socket_name_(std::move(socket_name)),
+      socket_mode_(socket_mode),
+      lock_timeout_(lock_timeout) {}
 
 UdsAcceptor::~UdsAcceptor() { stop(); }
 
@@ -355,10 +425,19 @@ tl::expected<void, std::string> UdsAcceptor::start() {
 
     const bool filesystem = isFilesystemUdsPath(socket_name_);
     if (filesystem) {
+        // Held until stop() has removed the socket: a cooperating acceptor
+        // cannot probe, bind or unlink this path in the meantime.
+        auto lock_result = acquirePathLock();
+        if (!lock_result) {
+            ::close(listen_fd_);
+            listen_fd_ = -1;
+            return tl::make_unexpected(lock_result.error());
+        }
         auto remove_result = removeStaleSocketFile(socket_name_);
         if (!remove_result) {
             ::close(listen_fd_);
             listen_fd_ = -1;
+            releasePathLock();
             return tl::make_unexpected(remove_result.error());
         }
     }
@@ -368,12 +447,13 @@ tl::expected<void, std::string> UdsAcceptor::start() {
             errnoMessage("Failed to bind UDS socket '" + socket_name_ + "'");
         ::close(listen_fd_);
         listen_fd_ = -1;
+        releasePathLock();
         return tl::make_unexpected(error);
     }
 
     if (filesystem) {
         struct stat st;
-        if (stat(socket_name_.c_str(), &st) == 0) {
+        if (lstat(socket_name_.c_str(), &st) == 0) {
             bound_socket_file_ = true;
             bound_dev_ = st.st_dev;
             bound_ino_ = st.st_ino;
@@ -386,6 +466,7 @@ tl::expected<void, std::string> UdsAcceptor::start() {
             ::close(listen_fd_);
             listen_fd_ = -1;
             unlinkBoundSocketFile();
+            releasePathLock();
             return tl::make_unexpected(error);
         }
     }
@@ -396,6 +477,7 @@ tl::expected<void, std::string> UdsAcceptor::start() {
         ::close(listen_fd_);
         listen_fd_ = -1;
         unlinkBoundSocketFile();
+        releasePathLock();
         return tl::make_unexpected(error);
     }
 
@@ -428,7 +510,47 @@ void UdsAcceptor::stop() {
         ::close(listen_fd_);
         listen_fd_ = -1;
     }
+    // Still under the path lock: a starter waiting for it sees either our
+    // socket (and waits) or no socket, never a half-removed one.
     unlinkBoundSocketFile();
+    releasePathLock();
+}
+
+tl::expected<void, std::string> UdsAcceptor::acquirePathLock() {
+    if (lock_fd_ >= 0) return {};
+    const std::string lock_path = socket_name_ + ".lock";
+    int fd = ::open(lock_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        return tl::make_unexpected(
+            errnoMessage("Failed to open UDS lock file '" + lock_path + "'"));
+    }
+    const auto deadline = std::chrono::steady_clock::now() + lock_timeout_;
+    while (true) {
+        if (::flock(fd, LOCK_EX | LOCK_NB) == 0) break;
+        if (errno == EINTR) continue;
+        if (errno != EWOULDBLOCK ||
+            std::chrono::steady_clock::now() >= deadline) {
+            auto error =
+                errno == EWOULDBLOCK
+                    ? "UDS socket path '" + socket_name_ +
+                          "' is held by another acceptor (lock " + lock_path +
+                          ")"
+                    : errnoMessage("Failed to lock '" + lock_path + "'");
+            ::close(fd);
+            return tl::make_unexpected(error);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    lock_fd_ = fd;
+    return {};
+}
+
+void UdsAcceptor::releasePathLock() {
+    if (lock_fd_ < 0) return;
+    // Closing the descriptor drops the flock. The lock file stays: removing
+    // it would let two starters lock two different inodes.
+    ::close(lock_fd_);
+    lock_fd_ = -1;
 }
 
 void UdsAcceptor::unlinkBoundSocketFile() {

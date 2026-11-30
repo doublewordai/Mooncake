@@ -514,6 +514,25 @@ class RealClient : public PyClient {
     tl::expected<void, ErrorCode> batch_release_hot_cache(
         const std::vector<std::string> &keys);
 
+    // Hot cache acquire for a dummy client that mapped this RealClient's hot
+    // cache segment while it reported instance id `instance_id`. The offset is
+    // only meaningful in that segment, so a request naming another instance
+    // (the dummy still maps a previous RealClient's segment) or a client with
+    // no shared memory mapped here is refused with CLIENT_NOT_FOUND, which
+    // makes the dummy re-register and map this instance's segment.
+    tl::expected<std::tuple<uint64_t, size_t>, ErrorCode>
+    acquire_hot_cache_checked(const std::string &key, const UUID &client_id,
+                              uint64_t instance_id);
+    std::vector<tl::expected<std::tuple<uint64_t, size_t>, ErrorCode>>
+    batch_acquire_hot_cache_checked(const std::vector<std::string> &keys,
+                                    const UUID &client_id,
+                                    uint64_t instance_id);
+    // Releases a reference taken by acquire_hot_cache_checked, only when this
+    // is the instance that handed it out; otherwise a no-op, so a handle that
+    // outlived a RealClient restart never drops a reference it doesn't hold.
+    tl::expected<void, ErrorCode> release_hot_cache_checked(
+        const std::string &key, uint64_t instance_id);
+
     // Allocator-backed buffer acquire: allocates + fills, keeps handle alive.
     // Returns (dummy_addr, size).
     tl::expected<std::tuple<uint64_t, size_t>, ErrorCode> acquire_buffer_dummy(

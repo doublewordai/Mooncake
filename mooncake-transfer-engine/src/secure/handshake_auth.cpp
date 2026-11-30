@@ -89,6 +89,7 @@ std::string AddP2dEndpoint(const std::string &str) {
     v["host"] = ep.host;
     v["port"] = ep.port;
     v["boot"] = Hex(ep.boot);
+    v["v"] = kP2dEndpointVersion;
     root[kP2dMember] = v;
     return Json::FastWriter{}.write(root);
 }
@@ -108,6 +109,14 @@ void RecordP2dEndpoint(const std::string &str) {
     const std::string host = v["host"].asString();
     if (port <= 0 || port > 65535 || host.empty() || host.size() > 255)
         return;
+    if (!v.isMember("v") || !v["v"].isInt() ||
+        v["v"].asInt() != kP2dEndpointVersion) {
+        LOG(WARNING) << "secure push: ignoring an endpoint for "
+                     << root["name"].asString()
+                     << " of an unsupported version (the receiver runs another "
+                        "wire version)";
+        return;
+    }
     std::string boot;
     if (!v.isMember("boot") || !v["boot"].isString() ||
         !Unhex(v["boot"].asString(), &boot) || boot.size() != kP2dBootSize) {

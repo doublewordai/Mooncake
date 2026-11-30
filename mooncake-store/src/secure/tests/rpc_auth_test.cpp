@@ -117,6 +117,11 @@ class RpcAuthTest : public ::testing::Test {
     std::string ServerId() const {
         return "127.0.0.1:" + std::to_string(port_);
     }
+    // What follows the tag in an attachment for this server.
+    std::string Suffix() const {
+        return std::string(1, static_cast<char>(secure::kRpcWireVersion)) +
+               ServerId();
+    }
 
     // A tag for Put(key), as the client seam makes it (for this test's
     // server unless another id is given).
@@ -203,7 +208,7 @@ TEST_F(RpcAuthTest, StaleTokenIsRefused) {
         secure::RpcArgsDigest<&Store::Put>(std::string("k")), ServerId());
     const std::string token = ca::MakeTagAtForTesting(ca::Domain::kRpcRequest,
                                                       bound, NowMs() - 6000) +
-                              ServerId();
+                              Suffix();
     EXPECT_EQ(PutWith(client, token), secure::kUnauthenticated);
     EXPECT_EQ(store.puts.load(), 0);
 }
@@ -226,7 +231,7 @@ TEST_F(RpcAuthTest, TagForAnotherServerIsRefused) {
     // A token whose appended id was swapped after tagging is refused too.
     std::string swapped = PutToken("k", "127.0.0.1:" + other_port);
     swapped.resize(ca::kTagSize);
-    swapped += ServerId();
+    swapped += Suffix();
     EXPECT_EQ(PutWith(client, swapped), secure::kUnauthenticated);
     // A client that dialed a name binds to the port; one with binding off
     // binds to any server.
@@ -249,9 +254,27 @@ TEST_F(RpcAuthTest, TagMadeBeforeTheServerStartedIsRefused) {
         secure::RpcArgsDigest<&Store::Put>(std::string("k")), ServerId());
     const std::string before = ca::MakeTagAtForTesting(ca::Domain::kRpcRequest,
                                                        bound, NowMs() - 1000) +
-                               ServerId();
+                               Suffix();
     EXPECT_EQ(PutWith(client, before), secure::kUnauthenticated);
     EXPECT_EQ(PutWith(client, PutToken()), 0);
+    EXPECT_EQ(store.puts.load(), 1);
+}
+
+// A tag carries its wire version: a version this build does not accept, or
+// an attachment without one (the tag alone), is refused before the MAC.
+TEST_F(RpcAuthTest, UnknownWireVersionIsRefused) {
+    Store store;
+    auto server = Serve(store, nullptr);
+    coro_rpc::coro_rpc_client client;
+    ASSERT_NO_FATAL_FAILURE(Connect(client));
+    std::string token = PutToken();
+    ASSERT_EQ(token[ca::kTagSize], static_cast<char>(secure::kRpcWireVersion));
+    std::string future = token;
+    future[ca::kTagSize] = static_cast<char>(secure::kRpcWireVersion + 1);
+    EXPECT_EQ(PutWith(client, future), secure::kUnauthenticated);
+    EXPECT_EQ(PutWith(client, token.substr(0, ca::kTagSize)),
+              secure::kUnauthenticated);
+    EXPECT_EQ(PutWith(client, token), 0);
     EXPECT_EQ(store.puts.load(), 1);
 }
 

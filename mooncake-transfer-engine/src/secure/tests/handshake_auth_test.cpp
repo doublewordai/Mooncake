@@ -212,6 +212,17 @@ TEST_F(HandshakeAuthTest, P2dEndpointTravelsOnlyInAuthenticatedMetadata) {
     EXPECT_EQ(ReadFrom(bootless).first, HandShakeRequestType::Metadata);
     EXPECT_FALSE(LookupP2dEndpoint(bootless_name, &host, &port));
 
+    // Nor one of a wire version this build does not accept.
+    const std::string future_name = "10.0.0.4:" + std::to_string(1000 + run);
+    auto future = Frame(HandShakeRequestType::Metadata,
+                        "{\"name\":\"" + future_name +
+                            "\",\"mc_secure_p2d\":{\"v\":" +
+                            std::to_string(kP2dEndpointVersion + 1) +
+                            ",\"host\":\"10.0.0.4\",\"port\":1,\"boot\":\"" +
+                            std::string(2 * kP2dBootSize, 'a') + "\"}}");
+    EXPECT_EQ(ReadFrom(future).first, HandShakeRequestType::Metadata);
+    EXPECT_FALSE(LookupP2dEndpoint(future_name, &host, &port));
+
     // Refused: an endpoint in an untagged message or one tagged under
     // another key is never recorded.
     const std::string forged_name = "10.0.0.2:" + std::to_string(1000 + run);

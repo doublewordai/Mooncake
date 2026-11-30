@@ -132,6 +132,28 @@ seen (per sender sealer, a 4096-message window), and each sender uses a
 sealer of its own per receiver, so that window sees one sender's requests
 numbered densely.
 
+## Wire versions and rolling updates
+
+Every Mooncake process of one store cluster (masters, prefills, decodes,
+store clients) must run the same secure wire version, or a build that
+accepts both during a rolling update. The versions on the wire:
+
+| Where | Version |
+| --- | --- |
+| control-auth tag (handshake, RPC) | the tag's magic, `MCA1` |
+| store RPC attachment (tag, version byte, server id) | `kRpcWireVersion` in [`rpc_auth.h`](../../../mooncake-store/src/secure/rpc_auth.h) |
+| push endpoint advertised in the handshake (`mc_secure_p2d.v`) | `kP2dEndpointVersion` in [`handshake_auth.h`](handshake_auth.h) |
+| push control channel (HELLO) | `kHelloVersion` in `secure_push.cpp` |
+| sealed objects and segments | the sealed header's format version (`kv_crypto.h`) |
+
+A receiver refuses a version it does not accept (an RPC with
+`kUnauthenticated`, an endpoint by not recording it, so the sender does not
+push there). A release that changes a format must keep accepting the
+previous version for at least one release, so masters (in prefill pods),
+prefills and decodes can roll at different times; a release that drops the
+old version needs every process of the cluster on the new one first (or a
+new store cluster id for the new image generation).
+
 ## Opening sealed bytes in memory peers can write
 
 Ciphertext lives in NIC-registered memory a fabric peer may be able to

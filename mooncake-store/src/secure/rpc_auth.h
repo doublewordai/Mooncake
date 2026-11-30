@@ -83,8 +83,8 @@ std::string RpcServerIdOfEndpoint(const asio::ip::address &address,
 bool RpcServerIdMatches(std::string_view id, std::string_view local_id);
 
 // The attachment for a call of `func_id` whose arguments have digest
-// `args_digest` (RpcArgsDigest), to server `server_id`: a tag, then the server
-// id. Empty without a usable key.
+// `args_digest` (RpcArgsDigest), to server `server_id`: a tag, the wire
+// version, then the server id. Empty without a usable key.
 std::string MakeRpcToken(uint32_t func_id, std::string_view args_digest,
                          std::string_view server_id);
 // The checks of CheckRpcTokenOrThrow that need neither the arguments nor the
@@ -99,9 +99,16 @@ void PrecheckRpcTokenOrThrow(std::string_view attachment,
 void CheckRpcTokenOrThrow(std::string_view attachment, uint32_t func_id,
                           std::string_view args_digest,
                           std::string_view local_id);
-// What a tag covers: the route key, the arguments' digest, the server id.
+// The format of a request's attachment: tag | wire version | server id.
+// Every Mooncake process of one store cluster must run the same wire version
+// (or a build that accepts both, during a rolling update); see SECURE_KV.md.
+constexpr uint8_t kRpcWireVersion = 1;
+
+// What a tag covers: the wire version, the route key, the arguments'
+// digest, the server id.
 std::string RpcBound(uint32_t func_id, std::string_view args_digest,
-                     std::string_view server_id);
+                     std::string_view server_id,
+                     uint8_t wire_version = kRpcWireVersion);
 
 // Incremental SHA-256 (rpc_auth.cpp, so OpenSSL stays out of this header).
 class Sha256 {

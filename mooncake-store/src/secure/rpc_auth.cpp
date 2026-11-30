@@ -5,6 +5,7 @@
 
 #include <cstdlib>
 #include <mutex>
+#include <optional>
 
 #include "control_auth.h"
 
@@ -20,9 +21,10 @@ namespace ca = control_auth;
 constexpr size_t kMaxServerIdSize = 64;
 
 std::string RpcBound(uint32_t func_id, std::string_view args_digest,
-                     std::string_view server_id) {
-    std::string b(4, '\0');
-    for (int i = 3; i >= 0; --i) {
+                     std::string_view server_id, uint8_t wire_version) {
+    std::string b(1, static_cast<char>(wire_version));
+    b.append(4, '\0');
+    for (int i = 4; i >= 1; --i) {
         b[i] = static_cast<char>(func_id & 0xff);
         func_id >>= 8;
     }
@@ -51,10 +53,22 @@ bool BindServerEnabled() {
     return enabled;
 }
 
-std::string_view ServerIdOf(std::string_view attachment) {
-    return attachment.size() > ca::kTagSize ? attachment.substr(ca::kTagSize)
-                                            : std::string_view();
+// tag | wire version (1 byte) | server id
+std::optional<uint8_t> WireVersionOf(std::string_view attachment) {
+    if (attachment.size() <= ca::kTagSize) return std::nullopt;
+    return static_cast<uint8_t>(attachment[ca::kTagSize]);
 }
+
+std::string_view ServerIdOf(std::string_view attachment) {
+    return attachment.size() > ca::kTagSize + 1
+               ? attachment.substr(ca::kTagSize + 1)
+               : std::string_view();
+}
+
+// The wire versions this build accepts. A release that changes the format
+// keeps accepting the previous version for one release, so a store whose
+// processes roll at different times keeps working (SECURE_KV.md).
+bool AcceptedWireVersion(uint8_t v) { return v == kRpcWireVersion; }
 
 [[noreturn]] void Refuse(uint32_t func_id, const char *why) {
     LOG_EVERY_N(WARNING, 100)
@@ -192,6 +206,7 @@ std::string MakeRpcToken(uint32_t func_id, std::string_view args_digest,
             << "); RPC requests go untagged and will be refused";
         return tag;
     }
+    tag.push_back(static_cast<char>(kRpcWireVersion));
     tag.append(server_id);
     return tag;
 }
@@ -200,6 +215,10 @@ void PrecheckRpcTokenOrThrow(std::string_view attachment,
                              std::string_view local_id) {
     const auto verdict = ca::PrecheckTag(attachment.substr(0, ca::kTagSize));
     if (verdict != ca::Verdict::kOk) Refuse(0, ca::VerdictName(verdict));
+    const auto version = WireVersionOf(attachment);
+    if (!version || !AcceptedWireVersion(*version)) {
+        Refuse(0, "unsupported RPC tag wire version");
+    }
     const std::string_view id = ServerIdOf(attachment);
     if (id.empty() || id.size() > kMaxServerIdSize) {
         Refuse(0, "tag names no server");
@@ -212,6 +231,10 @@ void PrecheckRpcTokenOrThrow(std::string_view attachment,
 void CheckRpcTokenOrThrow(std::string_view attachment, uint32_t func_id,
                           std::string_view args_digest,
                           std::string_view local_id) {
+    const auto version = WireVersionOf(attachment);
+    if (!version || !AcceptedWireVersion(*version)) {
+        Refuse(func_id, "unsupported RPC tag wire version");
+    }
     const std::string_view id = ServerIdOf(attachment);
     if (id.empty() || id.size() > kMaxServerIdSize ||
         !RpcServerIdMatches(id, local_id)) {
@@ -219,7 +242,7 @@ void CheckRpcTokenOrThrow(std::string_view attachment, uint32_t func_id,
     }
     auto verdict = ca::VerifyTag(ca::Domain::kRpcRequest,
                                  attachment.substr(0, ca::kTagSize),
-                                 RpcBound(func_id, args_digest, id));
+                                 RpcBound(func_id, args_digest, id, *version));
     if (verdict == ca::Verdict::kOk) return;
     Refuse(func_id, ca::VerdictName(verdict));
 }

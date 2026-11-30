@@ -27,6 +27,7 @@
 #include "common/network.h"
 #include "crc32c.h"
 #include "ha/kv/ha_kv_backend.h"
+#include "ha/leadership/backends/etcd/etcd_leader_coordinator.h"
 #include "ha/oplog/oplog_batch_codec.h"
 #include "ha/oplog/oplog_batch_types.h"
 #include "ha/snapshot/batch_oplog/batch_oplog_pruning_coordinator.h"
@@ -579,7 +580,8 @@ class PeerSnapshotResetTest : public PeerSnapshotStoreTest {
         std::this_thread::sleep_for(kGrace + std::chrono::milliseconds(50));
         m.Tick();
     }
-    const std::string view_key_ = "mooncake-store/" + kCluster + "/master_view";
+    const std::string view_key_ =
+        ha::backends::etcd::EtcdLeaderCoordinator::BuildMasterViewKey(kCluster);
 };
 
 TEST_F(PeerSnapshotResetTest, UnrestorableClusterStartsEmptyAfterGrace) {
@@ -643,9 +645,72 @@ TEST_F(PeerSnapshotResetTest, RefusedWhileALeaderIsServing) {
     TickPastGrace(b);
     EXPECT_EQ("(absent)", Epoch());
     EXPECT_EQ("5", Floor());
-    // A warming leader is not serving: the grace period runs.
+    // A warming leader is restoring: never reset under it, but the grace
+    // period runs (candidates of an unrestorable cluster come and go).
     backend_.Put(view_key_, "__mooncake_service_warming__:42");
     TickPastGrace(b);
+    TickPastGrace(b);
+    EXPECT_EQ("(absent)", Epoch());
+    EXPECT_EQ("5", Floor());
+    // It gave up: the first tick without it resets, with no new grace.
+    backend_.DeleteRange(view_key_, view_key_ + '\0');
+    b.Tick();
+    EXPECT_EQ("1", Epoch());
+}
+
+// An ordinary failover seen from a seat that cannot reach its peers: the
+// holders announce the snapshot on live (leased) entries but do not answer
+// from here. The seat must not reset the cluster under them.
+TEST_F(PeerSnapshotResetTest, UnreachableLeasedHolderPreventsReset) {
+    LoseEveryHolder();
+    const std::string id = std::to_string(5) + "-" + kOwner;
+    const std::string entry = PeerSnapshotRegistryPrefix(kCluster) + "127.0.0.1:1";
+    backend_.PutExpiring(
+        entry, R"({"address":"127.0.0.1:1","leased":true,"held":[")" + id +
+                   R"("],"updated_ms":0})",
+        std::chrono::seconds(60));
+    auto& b = Start(1, 2, kGrace);
+    TickPastGrace(b);
+    TickPastGrace(b);
+    EXPECT_EQ("(absent)", Epoch());
+    EXPECT_EQ("5", Floor());
+    // The holder dies: its lease goes, and then the grace period runs.
+    backend_.DeleteRange(entry, entry + '\0');
+    TickPastGrace(b);
+    EXPECT_EQ("1", Epoch());
+}
+
+// A holder that answers it does not have the snapshot does not count.
+TEST_F(PeerSnapshotResetTest, HolderThatAnswersNotFoundDoesNotCount) {
+    LoseEveryHolder();
+    const std::string id = std::to_string(5) + "-" + kOwner;
+    Start(2);  // serves an empty directory; never ticks, so never announces
+    backend_.PutExpiring(
+        PeerSnapshotRegistryPrefix(kCluster) + Address(2),
+        R"({"address":")" + Address(2) + R"(","leased":true,"held":[")" + id +
+            R"("],"updated_ms":0})",
+        std::chrono::seconds(60));
+    auto& b = Start(1, 2, kGrace);
+    TickPastGrace(b);
+    EXPECT_EQ("1", Epoch());
+}
+
+// A reset transaction that loses a race is retried once the cluster is read
+// again, without serving the grace period again.
+TEST_F(PeerSnapshotResetTest, FailedTransactionKeepsTheGraceServed) {
+    LoseEveryHolder();
+    auto& b = Start(1, 2, kGrace);
+    b.Tick();
+    std::this_thread::sleep_for(kGrace + std::chrono::milliseconds(50));
+    const auto lock = ha::BuildBatchOpLogSnapshotMaintenanceKey(kCluster);
+    backend_.before_txn = [&] {
+        backend_.before_txn = nullptr;
+        backend_.Put(lock, kOwner);  // maintenance starts and ends meanwhile
+    };
+    b.Tick();
+    EXPECT_EQ("(absent)", Epoch());
+    backend_.DeleteRange(lock, lock + '\0');
+    b.Tick();  // no new grace period
     EXPECT_EQ("1", Epoch());
 }
 

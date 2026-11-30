@@ -35,8 +35,12 @@
 // The store is a cache, so an unrestorable cluster starts empty rather than
 // staying down. It is unrestorable when the OpLog has been pruned (a
 // compaction floor exists) and no live master, this one included, holds the
-// latest or fallback snapshot. Once that has held continuously for the grace
-// period with no leader serving, one master resets it: an etcd transaction,
+// latest or fallback snapshot: a master whose registry entry announces one
+// counts as holding it unless it answers that it does not (an unreachable
+// one with a leased entry still counts; see LivePeers). Once that has held
+// continuously for the grace period, and no leader is serving or warming up
+// (restoring) at the moment of the reset, one master resets it: an etcd
+// transaction,
 // fenced on everything it observed (pointers, floor, master view, the
 // maintenance lock, the epoch), bumps the cluster's snapshot epoch
 // (PeerSnapshotEpochKey) and marks both pointers as reset; it then deletes the
@@ -204,7 +208,12 @@ class PeerSnapshotObjectStore final : public SnapshotObjectStore {
     void MaybeReset(const std::optional<std::string>& latest,
                     const std::optional<std::string>& fallback);
     void FinishReset();
-    bool PeerAnswersFor(const std::string& address, const std::string& key);
+    enum class PeerAnswer {
+        kHolds,     // it has the object
+        kLacks,     // it answered that it does not
+        kNoAnswer,  // unreachable, timed out or failed
+    };
+    PeerAnswer AskPeer(const std::string& address, const std::string& key);
     void WipeLocalSnapshots();
 
     PeerSnapshotStoreOptions options_;

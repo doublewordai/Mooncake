@@ -22,6 +22,7 @@
 #include "crc32c.h"
 #include "ha_metric_manager.h"
 #include "ha/kv/ha_kv_backend.h"
+#include "ha/leadership/backends/etcd/etcd_leader_coordinator.h"
 #include "ha/oplog/oplog_batch_types.h"
 #include "ha/oplog/oplog_types.h"
 #include "ha/snapshot/batch_oplog/metadata.h"
@@ -472,16 +473,24 @@ std::optional<std::string> PeerSnapshotObjectStore::FetchFromPeer(
     return std::nullopt;
 }
 
-bool PeerSnapshotObjectStore::PeerAnswersFor(const std::string& address,
-                                             const std::string& key) {
+PeerSnapshotObjectStore::PeerAnswer PeerSnapshotObjectStore::AskPeer(
+    const std::string& address, const std::string& key) {
     coro_rpc::coro_rpc_client client;
     client.get_config().request_timeout_duration = options_.connect_timeout;
     if (async_simple::coro::syncAwait(client.connect(
             std::string_view(address), options_.connect_timeout))) {
-        return false;
+        return PeerAnswer::kNoAnswer;
     }
     auto stat = Call<&PeerSnapshotService::Stat>(client, key);
-    return stat && stat->result().status == PeerSnapshotService::kOk;
+    if (!stat) return PeerAnswer::kNoAnswer;
+    switch (stat->result().status) {
+        case PeerSnapshotService::kOk:
+            return PeerAnswer::kHolds;
+        case PeerSnapshotService::kNotFound:
+            return PeerAnswer::kLacks;
+        default:
+            return PeerAnswer::kNoAnswer;
+    }
 }
 
 std::optional<std::string> PeerSnapshotObjectStore::FetchFromPeers(
@@ -696,7 +705,6 @@ void PeerSnapshotObjectStore::Tick() {
             [value](auto& metrics) { metrics.reset_epoch = value; });
     }
 
-    std::optional<uint64_t> keep_from;
     std::optional<std::string> raw[2];
     int i = 0;
     for (const auto& key :
@@ -704,8 +712,13 @@ void PeerSnapshotObjectStore::Tick() {
           ha::BuildBatchOpLogSnapshotFallbackKey(options_.cluster_id)}) {
         std::string pointer;
         const int slot = i++;
-        if (backend_.Get(key, pointer) != ErrorCode::OK) continue;
-        raw[slot] = pointer;
+        if (backend_.Get(key, pointer) == ErrorCode::OK) raw[slot] = pointer;
+    }
+
+    std::optional<uint64_t> keep_from;
+    for (const auto& pointer_value : raw) {
+        if (!pointer_value) continue;
+        const std::string& pointer = *pointer_value;
         const auto descriptor = ha::DecodeBatchOpLogSnapshotDescriptor(pointer);
         if (!descriptor) continue;
         keep_from = std::min(keep_from.value_or(UINT64_MAX),
@@ -780,7 +793,8 @@ void PeerSnapshotObjectStore::MaybeReset(
     const std::optional<std::string>& fallback) {
     if (options_.reset_grace.count() <= 0) return;
     const std::string& c = options_.cluster_id;
-    const std::string view_key = "mooncake-store/" + c + "/master_view";
+    const std::string view_key =
+        ha::backends::etcd::EtcdLeaderCoordinator::BuildMasterViewKey(c);
     std::string view;
     const ErrorCode view_error = backend_.Get(view_key, view);
     if (view_error != ErrorCode::OK && view_error != ErrorCode::ETCD_KEY_NOT_EXIST) {
@@ -827,20 +841,37 @@ void PeerSnapshotObjectStore::MaybeReset(
         if (HeldSnapshots().contains(d->snapshot_id)) {
             return reset_clock("this master holds a snapshot");
         }
-        // A registry entry stays fresh for a while after its master dies:
-        // a holder counts only if it answers for the snapshot now.
+        // A master that announces the snapshot holds it unless it says
+        // otherwise: one that cannot be reached from here (a blocked port,
+        // a slow answer) is not proof of loss, and a reset deletes the OpLog
+        // a hot standby may be restoring from. A leased entry is a live
+        // master (the lease goes with it); an unleased one may outlive its
+        // master by the stale window, so it counts only if it answers now.
         const std::string descriptor_key =
             ha::BuildBatchOpLogSnapshotDescriptorKey(snapshot_root_,
                                                      d->snapshot_id);
         for (const auto& peer : peers) {
-            if (peer.held.contains(d->snapshot_id) &&
-                PeerAnswersFor(peer.address, descriptor_key)) {
-                return reset_clock("a live master holds a snapshot");
+            if (!peer.held.contains(d->snapshot_id)) continue;
+            const PeerAnswer answer = AskPeer(peer.address, descriptor_key);
+            if (answer == PeerAnswer::kHolds ||
+                (answer == PeerAnswer::kNoAnswer && peer.leased)) {
+                return reset_clock(answer == PeerAnswer::kHolds
+                                       ? "a live master holds a snapshot"
+                                       : "a live master announces a snapshot "
+                                         "(not reachable from here)");
             }
         }
     }
 
     const auto now = std::chrono::steady_clock::now();
+    if (view_exists) {
+        // A leader is warming up: it is restoring, which may yet succeed.
+        // Never reset under it (the transaction would also fail on the
+        // view), but keep the grace period running: an unrestorable cluster
+        // can have candidates take and drop leadership over and over.
+        if (!unrestorable_since_) unrestorable_since_ = now;
+        return;
+    }
     if (!unrestorable_since_) {
         unrestorable_since_ = now;
         LOG(ERROR) << "Peer snapshot store: cluster " << c
@@ -888,10 +919,13 @@ void PeerSnapshotObjectStore::MaybeReset(
                  .value = std::to_string(next_epoch)}};
     const ErrorCode err = backend_.Txn(txn);
     if (err != ErrorCode::OK) {
+        // Something moved between the reads and the transaction (or etcd
+        // failed). The next tick reads everything again and either finds
+        // the cluster restorable (and stops the clock) or tries again; the
+        // grace period already served is not served again.
         LOG(WARNING) << "Peer snapshot store: reset of " << c
                      << " not taken (" << toString(err)
-                     << "); the cluster changed or another master reset it";
-        unrestorable_since_.reset();
+                     << "); re-reading the cluster on the next tick";
         return;
     }
     seen_epoch_ = std::to_string(next_epoch);

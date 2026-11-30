@@ -3,6 +3,9 @@
 #include "common/result.h"
 
 #include <atomic>
+#include <chrono>
+#include <functional>
+#include <optional>
 #include <csignal>
 #include <mutex>
 #include <shared_mutex>
@@ -14,6 +17,7 @@
 #include "pyclient.h"
 #include "store_rpc_client_io_context.h"
 #include "shm_helper.h"
+#include "uds_transport.h"
 #include <memory>
 
 namespace mooncake {
@@ -162,12 +166,13 @@ class DummyClient : public PyClient {
 
     [[nodiscard]] std::string get_hostname() const;
 
-    // Check if a pointer falls within the hot cache shm region
+    // Check if a pointer falls within the current hot cache shm mapping
     bool is_hot_cache_ptr(const void *ptr) const {
-        if (!hot_cache_base_) return false;
+        auto mapping = current_hot_cache();
+        if (!mapping) return false;
         auto p = reinterpret_cast<uintptr_t>(ptr);
-        auto base = reinterpret_cast<uintptr_t>(hot_cache_base_);
-        return p >= base && p < base + hot_cache_size_;
+        auto base = reinterpret_cast<uintptr_t>(mapping->base);
+        return p >= base && p < base + mapping->size;
     }
 
     int remove(const std::string &key, bool force = false);
@@ -210,6 +215,29 @@ class DummyClient : public PyClient {
     int tearDownAll();
 
     int health_check() override;
+
+    const UUID &client_id() const { return client_id_; }
+
+    // Test only: called with a step name at fixed points of re-registration
+    // ("after_local_registered": the fresh allocator segment is registered,
+    // the other buffers not yet), so a test can change the RealClient's state
+    // at exactly that point.
+    void set_test_hook_for_testing(std::function<void(const char *)> hook) {
+        std::lock_guard<std::mutex> lock(test_hook_mutex_);
+        test_hook_ = std::move(hook);
+    }
+    // Test only: re-register as if the RealClient had answered
+    // CLIENT_NOT_FOUND, while its context is in fact intact.
+    void request_reregister_for_testing() {
+        reregister_requested_.store(true);
+    }
+    // Base of the segment the RealClient's buffer allocator for this dummy
+    // uses (nullptr without a local buffer). Changes when re-registration
+    // retires it.
+    void *local_buffer_base() const {
+        auto segment = current_local_segment();
+        return segment ? segment->base : nullptr;
+    }
 
     tl::expected<UUID, ErrorCode> create_copy_task(
         const std::string &key, const std::vector<std::string> &targets);
@@ -347,14 +375,112 @@ class DummyClient : public PyClient {
     // For shared memory management
     ShmHelper *shm_helper_ = nullptr;
     std::string ipc_socket_path_;
-    void *local_buffer_base_ = nullptr;
 
-    // Hot cache shm mapping (obtained from real client via IPC)
-    void *hot_cache_base_ = nullptr;
-    size_t hot_cache_size_ = 0;
-    int hot_cache_fd_ = -1;
+    // The segment the RealClient builds this dummy's buffer allocator over
+    // (registered with is_local). Allocator-backed BufferHandles keep the
+    // segment they point into alive. When a RealClient has lost this dummy's
+    // context (restart, or it dropped the dummy), re-registration retires the
+    // segment and registers a fresh one: the new allocator then can never hand
+    // out an address an outstanding handle still uses, and a handle's release
+    // is sent only while its segment is still the current one.
+    struct LocalSegment {
+        ShmHelper *helper = nullptr;
+        void *base = nullptr;
+        size_t size = 0;
+        ~LocalSegment();
+    };
 
-    int request_hot_cache_fd();
+    // What a BufferHandle's release callback reaches the client through.
+    // Handles can outlive the DummyClient (Python keeps them after dropping
+    // the store); tearDownAll() clears `client` under the exclusive lock, so a
+    // later release does nothing, while the handle still holds its mapping.
+    struct ReleaseContext {
+        std::shared_mutex mutex;
+        DummyClient *client = nullptr;
+    };
+    std::shared_ptr<ReleaseContext> release_ctx_ =
+        std::make_shared<ReleaseContext>();
+    template <typename Fn>
+    static void with_live_client(const std::shared_ptr<ReleaseContext> &ctx,
+                                 Fn &&fn) {
+        std::shared_lock<std::shared_mutex> lock(ctx->mutex);
+        if (ctx->client) fn(*ctx->client);
+    }
+
+    // IPC exchanges with the RealClient have a receive deadline, and
+    // tearDownAll() shuts the one in progress down, so a stalled peer can
+    // neither block teardown nor hold segment frees indefinitely.
+    std::mutex ipc_mutex_;
+    int active_ipc_fd_ = -1;      // guarded by ipc_mutex_
+    bool ipc_cancelled_ = false;  // guarded by ipc_mutex_
+    std::chrono::seconds ipc_timeout_{120};
+    std::unique_ptr<UdsConnection> open_ipc_connection();
+    void close_ipc_connection(std::unique_ptr<UdsConnection> &connection);
+    void cancel_ipc();
+
+    // Set once setup_dummy has connected to a RealClient: tearDownAll asks
+    // the RealClient to clean up only then (a refused or never-set-up dummy
+    // has no RPC pool and nothing remote to clean up).
+    std::atomic<bool> session_established_{false};
+
+    std::mutex test_hook_mutex_;
+    std::function<void(const char *)> test_hook_;
+    void run_test_hook(const char *point);
+
+    // One DummyClient per process may be set up at a time: re-registration
+    // works from the process-wide ShmHelper registry and assumes every
+    // registered segment is its own. Our engines run one per process (each
+    // SGLang or vLLM rank is its own process).
+    bool claim_process_slot();
+    void release_process_slot();
+    int setup_dummy_impl(size_t mem_pool_size, size_t local_buffer_size,
+                         const std::string &server_address,
+                         const std::string &ipc_socket_path);
+    mutable std::mutex local_segment_mutex_;
+    std::shared_ptr<LocalSegment> local_segment_;
+    std::shared_ptr<LocalSegment> current_local_segment() const;
+    std::shared_ptr<LocalSegment> create_local_segment(size_t size);
+    // The release function for an allocator-backed buffer at dummy_addr,
+    // given the segment that was current before the request; nullopt (after
+    // releasing it on the RealClient) when the address is in neither that nor
+    // the current segment.
+    std::optional<std::function<void()>> allocator_release(
+        uint64_t dummy_addr, size_t size,
+        const std::shared_ptr<LocalSegment> &before);
+
+    // Hot cache shm mapping (obtained from real client via IPC), tagged with
+    // the instance id of the RealClient whose segment it maps. Hot-cache
+    // BufferHandles keep the mapping they point into alive, so a mapping
+    // replaced after a RealClient restart is unmapped only when the last such
+    // handle is released.
+    struct HotCacheMapping {
+        void *base = nullptr;
+        size_t size = 0;
+        int fd = -1;
+        uint64_t owner_instance_id = 0;
+        ~HotCacheMapping();
+    };
+    mutable std::mutex hot_cache_mutex_;
+    std::shared_ptr<HotCacheMapping> hot_cache_;
+    std::shared_ptr<HotCacheMapping> current_hot_cache() const;
+    void set_hot_cache(std::shared_ptr<HotCacheMapping> mapping);
+    std::shared_ptr<HotCacheMapping> request_hot_cache_mapping(
+        uint64_t owner_instance_id);
+
+    // Serializes re-registration with this dummy's own shared-memory
+    // registration and unregistration.
+    std::mutex registration_mutex_;
+    // IPC registration that succeeds only if the acknowledging RealClient is
+    // instance `expected_instance_id` (unchecked when 0: a RealClient without
+    // instance ids). A mismatch also requests re-registration.
+    int register_shm_via_ipc_checked(const ShmHelper::ShmSegment *shm,
+                                     bool is_local,
+                                     uint64_t expected_instance_id);
+    // The instance registrations must be acknowledged by: the current one
+    // when it reports ids, else 0.
+    uint64_t expected_ipc_instance() const {
+        return instance_id_supported_.load() ? real_instance_id_.load() : 0;
+    }
 
     // For high availability
     std::thread ping_thread_;
@@ -362,6 +488,25 @@ class DummyClient : public PyClient {
     std::atomic<bool> last_ping_healthy_{false};
     void ping_thread_main();
     std::atomic<bool> connected_{false};
+
+    // Fast-restart detection: the RealClient's per-process instance id as
+    // last seen (0 = unknown), whether that RealClient reports one at all,
+    // and a request (set when an RPC is answered CLIENT_NOT_FOUND) to
+    // re-register shared memory without waiting for a failed ping.
+    std::atomic<uint64_t> real_instance_id_{0};
+    std::atomic<bool> instance_id_supported_{false};
+    std::atomic<bool> reregister_requested_{false};
+    // Outcome of asking the RealClient for its instance id: an id, "this
+    // build has no such RPC" (an older RealClient), or a transport failure.
+    // Only the first two say anything about which RealClient answers.
+    struct InstanceIdProbe {
+        enum class Kind { kId, kUnsupported, kUnavailable } kind;
+        uint64_t id = 0;
+    };
+    InstanceIdProbe probe_real_instance_id();
+    std::optional<uint64_t> fetch_real_instance_id();
+    void request_reregister(ErrorCode error);
+    bool reregister_and_restore();
 
 #if defined(USE_ASCEND_DIRECT)
     mutable std::mutex external_fabric_registration_mutex_;

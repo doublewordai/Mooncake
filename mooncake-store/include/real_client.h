@@ -116,6 +116,10 @@ class RealClient : public PyClient {
         return -1;
     };
 
+    // Permission bits applied to a filesystem IPC socket (one whose path
+    // starts with '/'). Must be called before setup. Default 0660.
+    void set_ipc_socket_mode(unsigned int mode) { ipc_socket_mode_ = mode; }
+
     int initAll(const std::string &protocol, const std::string &device_name,
                 size_t mount_segment_size = 1024 * 1024 * 16);  // Default 16MB
 
@@ -509,6 +513,25 @@ class RealClient : public PyClient {
     // Batch hot cache release.
     tl::expected<void, ErrorCode> batch_release_hot_cache(
         const std::vector<std::string> &keys);
+
+    // Hot cache acquire for a dummy client that mapped this RealClient's hot
+    // cache segment while it reported instance id `instance_id`. The offset is
+    // only meaningful in that segment, so a request naming another instance
+    // (the dummy still maps a previous RealClient's segment) or a client with
+    // no shared memory mapped here is refused with CLIENT_NOT_FOUND, which
+    // makes the dummy re-register and map this instance's segment.
+    tl::expected<std::tuple<uint64_t, size_t>, ErrorCode>
+    acquire_hot_cache_checked(const std::string &key, const UUID &client_id,
+                              uint64_t instance_id);
+    std::vector<tl::expected<std::tuple<uint64_t, size_t>, ErrorCode>>
+    batch_acquire_hot_cache_checked(const std::vector<std::string> &keys,
+                                    const UUID &client_id,
+                                    uint64_t instance_id);
+    // Releases a reference taken by acquire_hot_cache_checked, only when this
+    // is the instance that handed it out; otherwise a no-op, so a handle that
+    // outlived a RealClient restart never drops a reference it doesn't hold.
+    tl::expected<void, ErrorCode> release_hot_cache_checked(
+        const std::string &key, uint64_t instance_id);
 
     // Allocator-backed buffer acquire: allocates + fills, keeps handle alive.
     // Returns (dummy_addr, size).
@@ -923,6 +946,27 @@ class RealClient : public PyClient {
 
     tl::expected<PingResponse, ErrorCode> ping(const UUID &client_id);
 
+    // Random value fixed for the life of this process. A DummyClient compares
+    // it across pings to notice a restarted RealClient at the same address,
+    // even when the restart is faster than one ping interval.
+    tl::expected<uint64_t, ErrorCode> get_instance_id_internal();
+    uint64_t instance_id() const { return instance_id_; }
+    // Test only: the instance id this RealClient reports over IPC (with a
+    // registration acknowledgement and a hot cache fd) instead of its own;
+    // 0 restores its own. Simulates an IPC peer that isn't the RPC peer.
+    void set_ipc_instance_id_for_testing(uint64_t id) {
+        ipc_instance_id_override_.store(id);
+    }
+    // Test only: likewise, for the id sent with the hot cache fd alone.
+    void set_hot_cache_fd_instance_id_for_testing(uint64_t id) {
+        hot_cache_fd_instance_id_override_.store(id);
+    }
+    // Test only: every IPC registration takes at least this long (as
+    // pinning a large buffer for RDMA does), while holding its lease.
+    void set_ipc_registration_delay_for_testing(std::chrono::milliseconds d) {
+        ipc_registration_delay_ms_.store(d.count());
+    }
+
     async_simple::coro::Lazy<
         tl::expected<BatchGetOffloadObjectResponse, ErrorCode>>
     batch_get_offload_object(const std::vector<std::string> &keys,
@@ -1224,6 +1268,7 @@ class RealClient : public PyClient {
     };
     mutable std::shared_mutex dummy_client_mutex_;
     std::unordered_map<UUID, ShmContext, boost::hash<UUID>> shm_contexts_;
+    const uint64_t instance_id_;
 
     mutable std::shared_mutex registered_buffer_mutex_;
     struct BufferRegistrationRecord {
@@ -1332,6 +1377,7 @@ class RealClient : public PyClient {
 
     // IPC Server members for receiving FD from Dummy Clients
     std::string ipc_socket_path_;
+    unsigned int ipc_socket_mode_ = 0660;
     std::unique_ptr<UdsAcceptor> uds_acceptor_;
     int start_ipc_server();
     int stop_ipc_server();
@@ -1341,7 +1387,34 @@ class RealClient : public PyClient {
     void stop_http_server();
 
     void handle_ipc_shm_register(UdsConnection &connection);
-    void handle_ipc_shm_fd_request(UdsConnection &connection);
+    void handle_ipc_shm_fd_request(UdsConnection &connection,
+                                   bool with_instance_id = false);
+    uint64_t ipc_instance_id() const {
+        const uint64_t override_id = ipc_instance_id_override_.load();
+        return override_id != 0 ? override_id : instance_id_;
+    }
+    std::atomic<uint64_t> ipc_instance_id_override_{0};
+    std::atomic<int64_t> ipc_registration_delay_ms_{0};
+    // Registration leases: a dummy registering memory sends no pings (its
+    // ping thread is the one registering), and registering a large buffer
+    // for RDMA can take longer than the client TTL. The expiry monitor
+    // neither expires a client with a registration in progress nor one whose
+    // last registration ended less than a TTL ago. Decisions and the unmap
+    // they lead to are made under this mutex.
+    std::mutex registration_lease_mutex_;
+    std::unordered_map<UUID, int, boost::hash<UUID>> active_registrations_;
+    std::unordered_map<UUID, std::chrono::steady_clock::time_point,
+                       boost::hash<UUID>>
+        registration_ended_at_;
+    // Drops a client's whole context with the teardown its mode needs
+    // (Ascend device mappings or POSIX shm), as the expiry monitor does.
+    tl::expected<void, ErrorCode> unmap_client_context(const UUID &client_id);
+    std::atomic<uint64_t> hot_cache_fd_instance_id_override_{0};
+    // A dummy registering a local buffer at a new address starts a new
+    // context: true when this client's context already has an allocator over
+    // a different buffer.
+    bool replaces_local_buffer(const UUID &client_id,
+                               uint64_t dummy_base_addr);
 
     void teardown_ascend_shm_buffer(MappedShm &shm);
     tl::expected<void, ErrorCode> setup_ascend_internal(

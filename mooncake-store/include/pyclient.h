@@ -26,6 +26,10 @@ namespace mooncake {
 enum IpcRequestType : uint32_t {
     IPC_SHM_REGISTER = 0,    // dummy → real: register a shm fd
     IPC_SHM_FD_REQUEST = 1,  // dummy → real: request a shm fd from real
+    // As IPC_SHM_FD_REQUEST, but the response (ShmFdResponseV2) names the
+    // RealClient instance whose segment the fd is. Older RealClients don't
+    // know it and close the connection.
+    IPC_SHM_FD_REQUEST_V2 = 2,
 };
 
 // Segment types for IPC_SHM_FD_REQUEST
@@ -138,6 +142,13 @@ struct ShmFdRequest {
 struct ShmFdResponse {
     int32_t status;     // 0 = success, <0 = error
     uint64_t shm_size;  // size of the shm region
+};
+
+// Response for IPC_SHM_FD_REQUEST_V2 (fd sent back via SCM_RIGHTS)
+struct ShmFdResponseV2 {
+    int32_t status;        // 0 = success, <0 = error
+    uint64_t shm_size;     // size of the shm region
+    uint64_t instance_id;  // the RealClient instance that owns the segment
 };
 
 class ClientRequester {

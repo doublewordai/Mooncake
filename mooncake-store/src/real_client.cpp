@@ -26,6 +26,8 @@
 #include <vector>
 
 #include "real_client.h"
+
+#include <random>
 #include "embedded_master.h"
 #include "environ.h"
 #include "environment_variables.h"
@@ -861,6 +863,21 @@ void ResourceTracker::signalHandler(int signal) {
 
 void ResourceTracker::exitHandler() { getInstance().cleanupAllResources(); }
 
+namespace {
+pthread_t g_signal_thread{};
+volatile sig_atomic_t g_signal_thread_ready = 0;
+
+// Async-signal-safe: only pthread_kill (or raise as a fallback).
+void forwardSignalToSignalThread(int sig) {
+    if (g_signal_thread_ready) {
+        pthread_kill(g_signal_thread, sig);
+    } else {
+        signal(sig, SIG_DFL);
+        raise(sig);
+    }
+}
+}  // namespace
+
 void ResourceTracker::startSignalThread() {
     std::call_once(signal_once_, [this]() {
         // Wait signal thread start
@@ -927,10 +944,38 @@ void ResourceTracker::startSignalThread() {
             }
         });
         ready_future.wait();  // Ensure thread is ready
+
+        // Threads created before ResourceTracker (e.g. by static
+        // initializers) do not have these signals blocked, so the kernel can
+        // deliver SIGTERM to one of them and the default action would kill
+        // the process without cleanup (leaving e.g. a filesystem IPC socket
+        // behind). Forward such deliveries to the signal thread instead.
+        g_signal_thread = signal_thread_.native_handle();
+        g_signal_thread_ready = 1;
+        struct sigaction forward{};
+        forward.sa_handler = forwardSignalToSignalThread;
+        sigemptyset(&forward.sa_mask);
+        forward.sa_flags = SA_RESTART;
+        for (int sig : {SIGINT, SIGTERM, SIGHUP}) {
+            sigaction(sig, &forward, nullptr);
+        }
     });
 }
 
-RealClient::RealClient() : prefetcher_(std::make_unique<SsdPrefetcher>()) {
+namespace {
+uint64_t generate_instance_id() {
+    std::random_device rd;
+    uint64_t id = 0;
+    while (id == 0) {  // 0 means "unknown" on the dummy side
+        id = (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
+    }
+    return id;
+}
+}  // namespace
+
+RealClient::RealClient()
+    : prefetcher_(std::make_unique<SsdPrefetcher>()),
+      instance_id_(generate_instance_id()) {
     // Initialize logging severity (leave as before)
     mooncake::init_ylt_log_level();
     use_hugepage_ = HugepageConfig::IsEnabledFromEnvironment();
@@ -2751,6 +2796,10 @@ tl::expected<void, ErrorCode> RealClient::put_internal(
     return {};
 }
 
+// Data-path RPCs from a DummyClient whose client_id has no mapped shared
+// memory here return CLIENT_NOT_FOUND (not INVALID_PARAMS), so the dummy can
+// tell "this RealClient does not know me" (e.g. it restarted) from bad input
+// and re-register its memory.
 tl::expected<void, ErrorCode> RealClient::put_dummy_helper(
     const std::string &key, std::span<const char> value,
     const ReplicateConfig &config, const UUID &client_id) {
@@ -2758,7 +2807,7 @@ tl::expected<void, ErrorCode> RealClient::put_dummy_helper(
     auto it = shm_contexts_.find(client_id);
     if (it == shm_contexts_.end()) {
         LOG(ERROR) << "client_id=" << client_id << ", error=shm_not_mapped";
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+        return tl::unexpected(ErrorCode::CLIENT_NOT_FOUND);
     }
     auto &context = it->second;
 #ifdef USE_ASCEND_DIRECT
@@ -2867,7 +2916,7 @@ tl::expected<void, ErrorCode> RealClient::put_batch_dummy_helper(
     auto it = shm_contexts_.find(client_id);
     if (it == shm_contexts_.end()) {
         LOG(ERROR) << "client_id=" << client_id << ", error=shm_not_mapped";
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+        return tl::unexpected(ErrorCode::CLIENT_NOT_FOUND);
     }
     auto &context = it->second;
 #ifdef USE_ASCEND_DIRECT
@@ -2970,7 +3019,7 @@ tl::expected<void, ErrorCode> RealClient::put_parts_dummy_helper(
     auto it = shm_contexts_.find(client_id);
     if (it == shm_contexts_.end()) {
         LOG(ERROR) << "client_id=" << client_id << ", error=shm_not_mapped";
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+        return tl::unexpected(ErrorCode::CLIENT_NOT_FOUND);
     }
     auto &context = it->second;
 #ifdef USE_ASCEND_DIRECT
@@ -4184,12 +4233,51 @@ tl::expected<void, ErrorCode> RealClient::release_hot_cache(
 }
 
 tl::expected<std::tuple<uint64_t, size_t>, ErrorCode>
+RealClient::acquire_hot_cache_checked(const std::string &key,
+                                      const UUID &client_id,
+                                      uint64_t instance_id) {
+    if (instance_id != instance_id_) {
+        return tl::make_unexpected(ErrorCode::CLIENT_NOT_FOUND);
+    }
+    {
+        std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
+        if (shm_contexts_.find(client_id) == shm_contexts_.end()) {
+            return tl::make_unexpected(ErrorCode::CLIENT_NOT_FOUND);
+        }
+    }
+    return acquire_hot_cache(key);
+}
+
+std::vector<tl::expected<std::tuple<uint64_t, size_t>, ErrorCode>>
+RealClient::batch_acquire_hot_cache_checked(
+    const std::vector<std::string> &keys, const UUID &client_id,
+    uint64_t instance_id) {
+    bool known = instance_id == instance_id_;
+    if (known) {
+        std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
+        known = shm_contexts_.find(client_id) != shm_contexts_.end();
+    }
+    if (!known) {
+        return std::vector<
+            tl::expected<std::tuple<uint64_t, size_t>, ErrorCode>>(
+            keys.size(), tl::make_unexpected(ErrorCode::CLIENT_NOT_FOUND));
+    }
+    return batch_acquire_hot_cache(keys);
+}
+
+tl::expected<void, ErrorCode> RealClient::release_hot_cache_checked(
+    const std::string &key, uint64_t instance_id) {
+    if (instance_id != instance_id_) return {};
+    return release_hot_cache(key);
+}
+
+tl::expected<std::tuple<uint64_t, size_t>, ErrorCode>
 RealClient::acquire_buffer_dummy(const std::string &key,
                                  const UUID &client_id) {
     std::unique_lock<std::shared_mutex> lock(dummy_client_mutex_);
     auto it = shm_contexts_.find(client_id);
     if (it == shm_contexts_.end()) {
-        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+        return tl::make_unexpected(ErrorCode::CLIENT_NOT_FOUND);
     }
     auto &context = it->second;
 #ifdef USE_ASCEND_DIRECT
@@ -4227,7 +4315,7 @@ tl::expected<void, ErrorCode> RealClient::release_buffer_dummy(
     std::unique_lock<std::shared_mutex> lock(dummy_client_mutex_);
     auto it = shm_contexts_.find(client_id);
     if (it == shm_contexts_.end()) {
-        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+        return tl::make_unexpected(ErrorCode::CLIENT_NOT_FOUND);
     }
 
     it->second.active_handles.erase(dummy_addr);
@@ -4239,7 +4327,7 @@ RealClient::allocate_buffer_dummy(size_t size, const UUID &client_id) {
     std::unique_lock<std::shared_mutex> lock(dummy_client_mutex_);
     auto it = shm_contexts_.find(client_id);
     if (it == shm_contexts_.end()) {
-        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+        return tl::make_unexpected(ErrorCode::CLIENT_NOT_FOUND);
     }
 
     auto &context = it->second;
@@ -4321,7 +4409,7 @@ RealClient::batch_acquire_buffer_dummy(const std::vector<std::string> &keys,
     auto ctx_it = shm_contexts_.find(client_id);
     if (ctx_it == shm_contexts_.end()) {
         for (auto &r : results)
-            r = tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+            r = tl::make_unexpected(ErrorCode::CLIENT_NOT_FOUND);
         return results;
     }
 #ifdef USE_ASCEND_DIRECT
@@ -4335,19 +4423,12 @@ RealClient::batch_acquire_buffer_dummy(const std::vector<std::string> &keys,
     }
 #endif
 
-    // Use batch_get_buffer_internal with dummy's allocator
-    lock.unlock();
+    // Read with the lock held, as acquire_buffer_dummy does: the reads write
+    // into this context's mapped buffers, which unmapping the context (TTL
+    // expiry, a new local buffer) would otherwise free underneath them, and
+    // the results are published into this same context.
     auto handles =
         batch_get_buffer_internal(keys, ctx_it->second.client_buffer_allocator);
-    lock.lock();
-
-    // Re-validate context after re-lock
-    ctx_it = shm_contexts_.find(client_id);
-    if (ctx_it == shm_contexts_.end()) {
-        for (auto &r : results)
-            r = tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-        return results;
-    }
     auto &ctx = ctx_it->second;
 
     for (size_t i = 0; i < keys.size(); ++i) {
@@ -5714,7 +5795,7 @@ RealClient::batch_put_from_dummy_helper(
     if (it == shm_contexts_.end()) {
         LOG(ERROR) << "client_id=" << client_id << ", error=shm_not_mapped";
         return std::vector<tl::expected<void, ErrorCode>>(
-            keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
+            keys.size(), tl::unexpected(ErrorCode::CLIENT_NOT_FOUND));
     }
     auto &context = it->second;
 
@@ -5880,7 +5961,7 @@ tl::expected<void, ErrorCode> RealClient::upsert_dummy_helper(
     auto it = shm_contexts_.find(client_id);
     if (it == shm_contexts_.end()) {
         LOG(ERROR) << "client_id=" << client_id << ", error=shm_not_mapped";
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+        return tl::unexpected(ErrorCode::CLIENT_NOT_FOUND);
     }
     auto &context = it->second;
     return upsert_internal(key, value, config, context.client_buffer_allocator);
@@ -5989,7 +6070,7 @@ tl::expected<void, ErrorCode> RealClient::upsert_from_dummy_helper(
     auto it = shm_contexts_.find(client_id);
     if (it == shm_contexts_.end()) {
         LOG(ERROR) << "client_id=" << client_id << ", error=shm_not_mapped";
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+        return tl::unexpected(ErrorCode::CLIENT_NOT_FOUND);
     }
     auto &context = it->second;
 
@@ -6017,7 +6098,7 @@ RealClient::batch_upsert_from_dummy_helper(
     if (it == shm_contexts_.end()) {
         LOG(ERROR) << "client_id=" << client_id << ", error=shm_not_mapped";
         return std::vector<tl::expected<void, ErrorCode>>(
-            keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
+            keys.size(), tl::unexpected(ErrorCode::CLIENT_NOT_FOUND));
     }
     auto &context = it->second;
 
@@ -6122,7 +6203,7 @@ tl::expected<void, ErrorCode> RealClient::upsert_parts_dummy_helper(
     auto it = shm_contexts_.find(client_id);
     if (it == shm_contexts_.end()) {
         LOG(ERROR) << "client_id=" << client_id << ", error=shm_not_mapped";
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+        return tl::unexpected(ErrorCode::CLIENT_NOT_FOUND);
     }
     auto &context = it->second;
     return upsert_parts_internal(key, values, config,
@@ -6209,7 +6290,7 @@ tl::expected<void, ErrorCode> RealClient::upsert_batch_dummy_helper(
     auto it = shm_contexts_.find(client_id);
     if (it == shm_contexts_.end()) {
         LOG(ERROR) << "client_id=" << client_id << ", error=shm_not_mapped";
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+        return tl::unexpected(ErrorCode::CLIENT_NOT_FOUND);
     }
     auto &context = it->second;
 
@@ -6277,7 +6358,7 @@ RealClient::batch_get_into_dummy_helper(
     if (it == shm_contexts_.end()) {
         LOG(ERROR) << "client_id=" << client_id << ", error=shm_not_mapped";
         co_return std::vector<tl::expected<int64_t, ErrorCode>>(
-            keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
+            keys.size(), tl::unexpected(ErrorCode::CLIENT_NOT_FOUND));
     }
     auto &context = it->second;
 
@@ -6345,7 +6426,7 @@ RealClient::batch_put_from_multi_buffers_dummy_helper(
     if (it == shm_contexts_.end()) {
         LOG(ERROR) << "client_id=" << client_id << ", error=shm_not_mapped";
         return std::vector<tl::expected<void, ErrorCode>>(
-            keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
+            keys.size(), tl::unexpected(ErrorCode::CLIENT_NOT_FOUND));
     }
     auto &context = it->second;
 
@@ -6385,7 +6466,7 @@ RealClient::batch_write_from_cuda_ipc_dummy_helper(
     if (it == shm_contexts_.end()) {
         LOG(ERROR) << "client_id=" << client_id << ", error=shm_not_mapped";
         return std::vector<tl::expected<void, ErrorCode>>(
-            requests.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
+            requests.size(), tl::unexpected(ErrorCode::CLIENT_NOT_FOUND));
     }
 
     const ShmContext &context = it->second;
@@ -6457,7 +6538,7 @@ RealClient::batch_get_into_cuda_ipc_dummy_helper(
         if (shm_contexts_.find(client_id) == shm_contexts_.end()) {
             LOG(ERROR) << "client_id=" << client_id << ", error=shm_not_mapped";
             return std::vector<tl::expected<int64_t, ErrorCode>>(
-                requests.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
+                requests.size(), tl::unexpected(ErrorCode::CLIENT_NOT_FOUND));
         }
     }
 
@@ -6503,7 +6584,7 @@ RealClient::batch_upsert_from_multi_buffers_dummy_helper(
     if (it == shm_contexts_.end()) {
         LOG(ERROR) << "client_id=" << client_id << ", error=shm_not_mapped";
         return std::vector<tl::expected<void, ErrorCode>>(
-            keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
+            keys.size(), tl::unexpected(ErrorCode::CLIENT_NOT_FOUND));
     }
     auto &context = it->second;
 
@@ -6538,7 +6619,7 @@ RealClient::batch_get_into_multi_buffers_dummy_helper(
     if (it == shm_contexts_.end()) {
         LOG(ERROR) << "client_id=" << client_id << ", error=shm_not_mapped";
         return std::vector<tl::expected<int64_t, ErrorCode>>(
-            keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
+            keys.size(), tl::unexpected(ErrorCode::CLIENT_NOT_FOUND));
     }
     auto &context = it->second;
 
@@ -6562,7 +6643,7 @@ tl::expected<int64_t, ErrorCode> RealClient::get_into_range_shm_helper(
     auto it = shm_contexts_.find(client_id);
     if (it == shm_contexts_.end()) {
         LOG(ERROR) << "client_id=" << client_id << ", error=shm_not_mapped";
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+        return tl::unexpected(ErrorCode::CLIENT_NOT_FOUND);
     }
     auto &context = it->second;
 
@@ -6644,7 +6725,7 @@ RealClient::get_into_ranges_shm_helper_impl(
         LOG(ERROR) << "client_id=" << client_id << ", error=shm_not_mapped";
         return build_ranged_read_internal_error_results(
             dummy_buffers.size(), all_keys, all_dst_offsets,
-            ErrorCode::INVALID_PARAMS);
+            ErrorCode::CLIENT_NOT_FOUND);
     }
 
     std::vector<size_t> mapped_capacities;
@@ -8960,6 +9041,10 @@ RealClient::batch_get_into_multi_buffers_internal(
     return results;
 }
 
+tl::expected<uint64_t, ErrorCode> RealClient::get_instance_id_internal() {
+    return instance_id_;
+}
+
 tl::expected<PingResponse, ErrorCode> RealClient::ping(const UUID &client_id) {
     std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
 
@@ -8996,29 +9081,34 @@ void RealClient::dummy_client_monitor_func() {
                 now + std::chrono::seconds(dummy_client_live_ttl_sec_);
         }
 
-        // Find out expired clients
-        std::vector<UUID> expired_clients;
-        for (auto it = client_ttl.begin(); it != client_ttl.end();) {
-            if (it->second < now) {
-                LOG(INFO) << "client_id=" << it->first
-                          << ", action=client_expired";
-                expired_clients.push_back(it->first);
-                it = client_ttl.erase(it);
-            } else {
-                ++it;
-            }
+        // Expire clients whose TTL passed, unless a registration lease
+        // keeps them alive. The decision and the unmap are made under the
+        // lease mutex, so no registration starts in between.
+        const auto ttl = std::chrono::seconds(dummy_client_live_ttl_sec_);
+        std::vector<UUID> candidates;
+        for (const auto &[client_id, deadline] : client_ttl) {
+            if (deadline < now) candidates.push_back(client_id);
         }
-
-        // Update the client status to NEED_REMOUNT
-        if (!expired_clients.empty()) {
-            for (auto &client_id : expired_clients) {
-                // Unmap mapped_shms associated with this client
-                if (globalConfig().ascend_agent_mode) {
-                    ascend_unmap_shm_internal(client_id);
-                } else {
-                    unmap_shm_internal(client_id);
-                }
+        for (const auto &client_id : candidates) {
+            std::lock_guard<std::mutex> lease(registration_lease_mutex_);
+            if (active_registrations_.count(client_id)) {
+                client_ttl[client_id] = now + ttl;
+                continue;
             }
+            auto ended = registration_ended_at_.find(client_id);
+            if (ended != registration_ended_at_.end() &&
+                ended->second + ttl > now) {
+                client_ttl[client_id] = ended->second + ttl;
+                continue;
+            }
+            LOG(INFO) << "client_id=" << client_id
+                      << ", action=client_expired";
+            client_ttl.erase(client_id);
+            if (ended != registration_ended_at_.end()) {
+                registration_ended_at_.erase(ended);
+            }
+            // Unmap mapped_shms associated with this client
+            (void)unmap_client_context(client_id);
         }
 
         std::this_thread::sleep_for(
@@ -9047,7 +9137,8 @@ void RealClient::stop_dummy_client_monitor() {
     }
 }
 int RealClient::start_ipc_server() {
-    uds_acceptor_ = std::make_unique<UdsAcceptor>(ipc_socket_path_);
+    uds_acceptor_ =
+        std::make_unique<UdsAcceptor>(ipc_socket_path_, ipc_socket_mode_);
     uds_acceptor_->registerHandler([this](UdsConnection &connection) {
         auto timeout_result = connection.setRecvTimeout(kIpcRequestRecvTimeout);
         if (!timeout_result) {
@@ -9065,6 +9156,8 @@ int RealClient::start_ipc_server() {
             handle_ipc_shm_register(connection);
         } else if (req_type == IPC_SHM_FD_REQUEST) {
             handle_ipc_shm_fd_request(connection);
+        } else if (req_type == IPC_SHM_FD_REQUEST_V2) {
+            handle_ipc_shm_fd_request(connection, /*with_instance_id=*/true);
         } else {
             LOG(ERROR) << "Unknown IPC request type: " << req_type;
         }
@@ -9095,15 +9188,102 @@ void RealClient::handle_ipc_shm_register(UdsConnection &connection) {
     }
 
     UUID client_id{req.client_id_first, req.client_id_second};
+    // Hold a registration lease for the whole exchange (see
+    // registration_lease_mutex_); its end counts as a sign of life.
+    {
+        std::lock_guard<std::mutex> lease(registration_lease_mutex_);
+        ++active_registrations_[client_id];
+    }
+    struct LeaseEnd {
+        RealClient *self;
+        const UUID &id;
+        ~LeaseEnd() {
+            std::lock_guard<std::mutex> lease(self->registration_lease_mutex_);
+            auto it = self->active_registrations_.find(id);
+            if (it != self->active_registrations_.end() && --it->second <= 0) {
+                self->active_registrations_.erase(it);
+            }
+            self->registration_ended_at_[id] = std::chrono::steady_clock::now();
+            // Enroll the client in expiry tracking as a ping does (expiry =
+            // registration end + TTL). Without this a dummy that dies after
+            // registering but before its first ping was never a candidate for
+            // expiry, and its mappings stayed for the RealClient's lifetime.
+            PodUUID pod_client_id = {id.first, id.second};
+            if (!self->dummy_client_ping_queue_.push(pod_client_id)) {
+                LOG(ERROR) << "client_id=" << id
+                           << ", error=dummy_client_ping_queue_full";
+            }
+        }
+    } lease_end{this, client_id};
+    if (const int64_t delay_ms = ipc_registration_delay_ms_.load();
+        delay_ms > 0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+    }
+
+    // A dummy recovering from a lost or doubtful context registers a fresh
+    // local buffer first. Its allocator must not share this client's context
+    // with an older one: outstanding handles of the old buffer would then be
+    // in the same context as new allocations. Start the context over, which
+    // also drops every mapping of the old one (the dummy re-registers its
+    // other buffers next). Re-registering the same local buffer stays a
+    // no-op, as older dummies expect.
+    if (req.is_local_buffer &&
+        replaces_local_buffer(client_id, req.dummy_base_addr)) {
+        LOG(INFO) << "client_id=" << client_id
+                  << ", action=new_local_buffer_resets_context";
+        auto reset = unmap_client_context(client_id);
+        if (!reset && reset.error() != ErrorCode::INVALID_PARAMS) {
+            // The old context could not be torn down safely: refuse rather
+            // than build a new allocator beside it.
+            LOG(ERROR) << "client_id=" << client_id
+                       << ", error=context_reset_failed: "
+                       << toString(reset.error());
+            close(fd);
+            int status = -1;
+            if (connection.sendRaw(&status, sizeof(status)) != 0) return;
+            const uint64_t id = ipc_instance_id();
+            connection.sendRaw(&id, sizeof(id));
+            return;
+        }
+    }
     auto result = map_shm_internal_with_device(
         fd, req.dummy_base_addr, req.shm_size, req.is_local_buffer,
         req.device_id, client_id);
 
     int status = result.has_value() ? 0 : -1;
-    connection.sendRaw(&status, sizeof(status));
+    if (connection.sendRaw(&status, sizeof(status)) != 0) return;
+    // Then this process's instance id, so the dummy can check that the
+    // registration reached the RealClient it talks RPC to. An older dummy
+    // reads only the status and closes the connection.
+    const uint64_t id = ipc_instance_id();
+    connection.sendRaw(&id, sizeof(id));
 }
 
-void RealClient::handle_ipc_shm_fd_request(UdsConnection &connection) {
+tl::expected<void, ErrorCode> RealClient::unmap_client_context(
+    const UUID &client_id) {
+    if (globalConfig().ascend_agent_mode) {
+        return ascend_unmap_shm_internal(client_id);
+    }
+    return unmap_shm_internal(client_id);
+}
+
+bool RealClient::replaces_local_buffer(const UUID &client_id,
+                                       uint64_t dummy_base_addr) {
+    std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
+    auto it = shm_contexts_.find(client_id);
+    if (it == shm_contexts_.end() || !it->second.client_buffer_allocator) {
+        return false;
+    }
+    for (const auto &shm : it->second.mapped_shms) {
+        if (shm.dummy_base_addr == static_cast<uintptr_t>(dummy_base_addr)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void RealClient::handle_ipc_shm_fd_request(UdsConnection &connection,
+                                           bool with_instance_id) {
     ShmFdRequest req;
     if (connection.recvRaw(&req, sizeof(req)) != 0) {
         LOG(ERROR) << "Failed to read ShmFdRequest payload";
@@ -9113,6 +9293,21 @@ void RealClient::handle_ipc_shm_fd_request(UdsConnection &connection) {
     ShmFdResponse resp{};
     resp.status = -1;
     resp.shm_size = 0;
+    // V2 responses also carry this instance's id.
+    auto reply = [&](int fd) {
+        if (with_instance_id) {
+            ShmFdResponseV2 v2{};
+            v2.status = resp.status;
+            v2.shm_size = resp.shm_size;
+            const uint64_t fd_override =
+                hot_cache_fd_instance_id_override_.load();
+            v2.instance_id = fd_override != 0 ? fd_override : ipc_instance_id();
+            return fd >= 0 ? connection.sendFd(fd, &v2, sizeof(v2))
+                           : connection.sendRaw(&v2, sizeof(v2));
+        }
+        return fd >= 0 ? connection.sendFd(fd, &resp, sizeof(resp))
+                       : connection.sendRaw(&resp, sizeof(resp));
+    };
 
     // Validate client_id against registered dummy clients
     UUID client_id{req.client_id_first, req.client_id_second};
@@ -9121,7 +9316,7 @@ void RealClient::handle_ipc_shm_fd_request(UdsConnection &connection) {
         if (shm_contexts_.find(client_id) == shm_contexts_.end()) {
             LOG(ERROR) << "Unregistered client_id in fd request: "
                        << client_id.first << ":" << client_id.second;
-            connection.sendRaw(&resp, sizeof(resp));
+            reply(-1);
             return;
         }
     }
@@ -9129,13 +9324,13 @@ void RealClient::handle_ipc_shm_fd_request(UdsConnection &connection) {
     // Currently only SHM_SEG_HOT_CACHE is supported
     if (req.segment_type != SHM_SEG_HOT_CACHE) {
         LOG(ERROR) << "Unknown segment_type: " << req.segment_type;
-        connection.sendRaw(&resp, sizeof(resp));
+        reply(-1);
         return;
     }
 
     if (!client_ || !client_->IsHotCacheEnabled()) {
         LOG(ERROR) << "Hot cache not available for fd request";
-        connection.sendRaw(&resp, sizeof(resp));
+        reply(-1);
         return;
     }
 
@@ -9143,14 +9338,14 @@ void RealClient::handle_ipc_shm_fd_request(UdsConnection &connection) {
     auto seg = hot_cache->GetShmSegment();
     if (!seg || seg->fd < 0) {
         LOG(ERROR) << "Hot cache shm segment not available";
-        connection.sendRaw(&resp, sizeof(resp));
+        reply(-1);
         return;
     }
 
     resp.status = 0;
     resp.shm_size = seg->size;
 
-    if (connection.sendFd(seg->fd, &resp, sizeof(resp)) < 0) {
+    if (reply(seg->fd) < 0) {
         LOG(ERROR) << "Failed to send hot cache fd to dummy client";
     }
 }

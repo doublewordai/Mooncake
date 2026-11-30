@@ -1359,6 +1359,58 @@ mooncake_client \
 | `--start_offload_rpc_server` | `true` | Start the offload RPC server for dummy clients |
 | `--enable_http_server` | `false` | Enable client-side `/health`, `/metrics`, `/metrics/summary`, and `/version` endpoints |
 | `--http_port` | `9300` | Client-side HTTP endpoint port |
+| `--ipc_socket_path` | empty | Unix socket for dummy-client shared-memory registration; see below |
+| `--ipc_socket_mode` | `0660` | Octal permission mode of a filesystem `--ipc_socket_path` |
+
+#### IPC socket for dummy clients
+
+A dummy client passes its shared-memory fd to the real client over a Unix
+domain socket. By default this is the abstract socket
+`@mooncake_client_<port>.sock`. Abstract sockets belong to a network
+namespace, so the dummy client must share the real client's network namespace
+(the same host, or the same Kubernetes pod).
+
+To connect across network namespaces on one machine, such as separate pods on
+the same Kubernetes node, use a filesystem socket instead: set
+`--ipc_socket_path` on `mooncake_client` and the same path on each dummy
+client. Any path starting with `/` is a filesystem socket. Both sides also read
+`MOONCAKE_IPC_SOCKET_PATH`, which applies when the flag (or the `setup_dummy`
+`ipc_socket_path` argument) is empty, so existing `setup_dummy` callers switch
+with only the environment variable.
+
+```bash
+# Real client pod (mounts hostPath /run/mooncake)
+mooncake_client --ipc_socket_path=/run/mooncake/client.sock --ipc_socket_mode=0660 ...
+
+# Dummy client pods (mount the same hostPath)
+export MOONCAKE_IPC_SOCKET_PATH=/run/mooncake/client.sock
+```
+
+On startup the real client takes an advisory lock on `<path>.lock`, which it
+holds until it has removed the socket file at shutdown. It waits up to 10
+seconds for a previous real client to release the lock, then refuses to start.
+Under the lock it removes a stale socket file left at the path by a previous
+run, but only if connecting to it is refused. It refuses to start if the path
+is a regular file or directory, if another process is still listening on it,
+or if it cannot tell (for example, a full accept backlog or no permission to
+connect). Both sides log whether they use an abstract name or a filesystem
+path. Leave the lock file in place. A real client running as a different user
+than the one that created it cannot open it.
+
+**Restarts:** a dummy client notices a restarted real client from its
+instance id, or from a `CLIENT_NOT_FOUND` answer, and registers its memory
+again. Each recovery registers a fresh allocator buffer and maps the hot cache
+again. Buffers handed out before the recovery keep their contents until they
+are released, and are never reused by the new allocator. Run one dummy client
+per process: a second `setup_dummy` in the same process fails until the first
+is torn down. A dummy client of this version works with a real client of the
+same version or of upstream 0.3.14, but not with test builds of the
+filesystem-socket change from before this version.
+
+**Security:** any process that can connect to the socket can register memory
+with the real client. The socket is created with `--ipc_socket_mode` (default
+`0660`: owner and group only). Mount the socket directory only into pods you
+trust, and run those pods with a user or group that the mode allows.
 
 `mooncake_client --version` prints the release version plus the short git hash,
 and the same value is logged at startup.

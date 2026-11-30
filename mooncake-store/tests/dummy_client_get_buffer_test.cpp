@@ -58,6 +58,13 @@ static void RegisterRpcHandlers(coro_rpc::coro_rpc_server &server,
     server.register_handler<&RealClient::release_hot_cache>(&rc);
     server.register_handler<&RealClient::batch_acquire_hot_cache>(&rc);
     server.register_handler<&RealClient::batch_release_hot_cache>(&rc);
+    // The instance id and the checked hot-cache RPCs: a dummy uses the hot
+    // cache only with them (RegisterClientRpcService registers both).
+    server.register_handler<&RealClient::get_instance_id_internal>(&rc);
+    server.register_handler<&RealClient::is_shm_mapped_internal>(&rc);
+    server.register_handler<&RealClient::acquire_hot_cache_checked>(&rc);
+    server.register_handler<&RealClient::batch_acquire_hot_cache_checked>(&rc);
+    server.register_handler<&RealClient::release_hot_cache_checked>(&rc);
     server.register_handler<&RealClient::acquire_buffer_dummy>(&rc);
     server.register_handler<&RealClient::release_buffer_dummy>(&rc);
     server.register_handler<&RealClient::batch_acquire_buffer_dummy>(&rc);

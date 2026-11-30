@@ -42,8 +42,12 @@ namespace {
 constexpr char kHkdfLabel[] = "mooncake-secure-v1";
 constexpr char kKeyIdLabel[] = "mooncake key id";
 constexpr size_t kMaxChunk = 1u << 30;  // EVP lengths are int
-// Redraw the subkey long before the 64-bit counter could wrap.
-constexpr uint64_t kCounterLimit = 1ull << 62;
+// A sealer redraws its salt, and so its subkey, after this many seals or
+// bytes under one subkey: well inside AES-GCM's usage bounds for one key
+// (NIST SP 800-38D; the confidentiality advantage grows with the blocks
+// processed), and for ChaCha20-Poly1305 alike. A redraw costs one HKDF.
+constexpr uint64_t kCounterLimit = 1ull << 32;
+constexpr uint64_t kBytesLimit = 1ull << 40;
 
 std::atomic<uint64_t> g_fork_generation{0};
 
@@ -441,10 +445,20 @@ SecureConfig SecureConfig::FromEnv() {
     c.key_inline = src.key_inline;
     c.previous_key_file = src.previous_key_file;
     c.previous_key_inline = src.previous_key_inline;
-    std::string alg = EnvStr("MC_SECURE_AEAD");
+    const std::string alg_raw = EnvStr("MC_SECURE_AEAD");
+    std::string alg = alg_raw;
     std::transform(alg.begin(), alg.end(), alg.begin(), ::tolower);
-    if (alg == "chacha20-poly1305" || alg == "chacha20poly1305")
+    if (alg == "chacha20-poly1305" || alg == "chacha20poly1305") {
         c.algorithm = Algorithm::kChaCha20Poly1305;
+    } else if (alg.empty() || alg == "aes-256-gcm" || alg == "aes256gcm" ||
+               alg == "aes-256gcm") {
+        c.algorithm = Algorithm::kAes256Gcm;
+    } else if (c.switch_error.empty()) {
+        // A typo must not quietly pick an algorithm the operator did not ask
+        // for.
+        c.switch_error = "MC_SECURE_AEAD='" + alg_raw +
+                         "' is not aes-256-gcm or chacha20-poly1305";
+    }
     c.staging_region_bytes =
         EnvSize("MC_SECURE_STAGING_BYTES", c.staging_region_bytes);
     c.staging_max_bytes =
@@ -536,6 +550,9 @@ struct Sealer::State {
     std::array<uint8_t, kSaltSize> salt{};
     std::array<uint8_t, kKeySize> subkey{};
     std::atomic<uint64_t> counter{0};
+    // Plaintext bytes sealed under this subkey (approximately: concurrent
+    // seals may overshoot kBytesLimit by their own sizes).
+    std::atomic<uint64_t> bytes{0};
     uint64_t fork_generation = 0;
     ~State() { OPENSSL_cleanse(subkey.data(), subkey.size()); }
 };
@@ -591,6 +608,11 @@ void Sealer::SetCounterForTesting(uint64_t value) {
     state_->counter.store(value);
 }
 
+void Sealer::SetBytesForTesting(uint64_t value) {
+    std::lock_guard<std::mutex> lock(mu_);
+    state_->bytes.store(value);
+}
+
 Error Sealer::Seal(const ConstSpan* plaintext, size_t count, ConstSpan aad,
                    MutableSpan out, size_t* sealed_len) {
     const size_t pt_len = TotalSize(plaintext, count);
@@ -605,14 +627,19 @@ Error Sealer::Seal(const ConstSpan* plaintext, size_t count, ConstSpan aad,
             if (state_->fork_generation !=
                     g_fork_generation.load(std::memory_order_relaxed) ||
                 state_->counter.load(std::memory_order_relaxed) >=
-                    kCounterLimit) {
+                    kCounterLimit ||
+                state_->bytes.load(std::memory_order_relaxed) >=
+                    kBytesLimit) {
                 Error e = Refresh();
                 if (e != Error::kOk) return e;
             }
             st = state_;
         }
         counter = st->counter.fetch_add(1, std::memory_order_relaxed);
-        if (counter < kCounterLimit) break;
+        if (counter < kCounterLimit) {
+            st->bytes.fetch_add(pt_len, std::memory_order_relaxed);
+            break;
+        }
         if (attempt > 2) return Error::kNonceExhausted;
     }
 

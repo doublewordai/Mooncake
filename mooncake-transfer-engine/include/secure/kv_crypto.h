@@ -181,12 +181,14 @@ class KeyRing {
 // documented in src/secure/secure_env.h. The data path's own settings:
 //   MC_SECURE_AEAD                 aes-256-gcm (default) | chacha20-poly1305;
 //                                  the algorithm this process seals with.
-//                                  Opening accepts both.
+//                                  Opening accepts both. Any other value is a
+//                                  configuration error (fails closed).
 //   MC_SECURE_STAGING_BYTES        size of each staging region (default 256MiB)
 //   MC_SECURE_STAGING_MAX_BYTES    cap on all staging regions (default 4GiB)
 struct SecureConfig {
     bool enabled = false;
-    // Non-empty when the switch is on but misconfigured (fail closed).
+    // Non-empty when the switch is on but misconfigured (fail closed): a bad
+    // switch value, or an unknown MC_SECURE_AEAD.
     std::string switch_error;
     std::string key_file;
     std::string key_inline;
@@ -290,6 +292,7 @@ class Sealer {
     void RotateForTesting();
     // For tests: sets the counter (to exercise exhaustion handling).
     void SetCounterForTesting(uint64_t value);
+    void SetBytesForTesting(uint64_t value);
 
    private:
     struct State;

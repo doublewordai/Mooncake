@@ -297,7 +297,8 @@ TEST(CryptoTest2, CounterExhaustionRedrawsSalt) {
     Opener o(ring);
     auto pt = Random(10);
     auto first = SealOne(*s, pt, "k");
-    s->SetCounterForTesting((1ull << 62) - 1);
+    // A subkey seals at most 2^32 messages.
+    s->SetCounterForTesting((1ull << 32) - 1);
     auto last = SealOne(*s, pt, "k");
     auto after = SealOne(*s, pt, "k");
     SealedInfo i1, i2, i3;
@@ -305,12 +306,58 @@ TEST(CryptoTest2, CounterExhaustionRedrawsSalt) {
     ParseHeader({last.bytes.data(), last.bytes.size()}, &i2);
     ParseHeader({after.bytes.data(), after.bytes.size()}, &i3);
     EXPECT_EQ(i1.salt, i2.salt);
-    EXPECT_EQ(i2.counter(), (1ull << 62) - 1);
+    EXPECT_EQ(i2.counter(), (1ull << 32) - 1);
     EXPECT_NE(i3.salt, i2.salt);
     EXPECT_EQ(i3.counter(), 0u);
     std::vector<uint8_t> got;
     EXPECT_EQ(OpenOne(o, after, "k", &got), Error::kOk);
     EXPECT_EQ(got, pt);
+}
+
+// A subkey also seals at most 2^40 bytes.
+TEST(CryptoTest2, ByteLimitRedrawsSalt) {
+    auto ring = Ring({8});
+    Error e;
+    auto s = Sealer::Create(ring, Purpose::kStoreObject, Algorithm::kAes256Gcm,
+                            &e);
+    Opener o(ring);
+    auto pt = Random(1000);
+    auto first = SealOne(*s, pt, "k");
+    s->SetBytesForTesting((1ull << 40) - 1);
+    auto last = SealOne(*s, pt, "k");  // crosses the limit
+    auto after = SealOne(*s, pt, "k");
+    SealedInfo i1, i2, i3;
+    ParseHeader({first.bytes.data(), first.bytes.size()}, &i1);
+    ParseHeader({last.bytes.data(), last.bytes.size()}, &i2);
+    ParseHeader({after.bytes.data(), after.bytes.size()}, &i3);
+    EXPECT_EQ(i1.salt, i2.salt);
+    EXPECT_NE(i3.salt, i2.salt);
+    EXPECT_EQ(i3.counter(), 0u);
+    std::vector<uint8_t> got;
+    EXPECT_EQ(OpenOne(o, after, "k", &got), Error::kOk);
+    EXPECT_EQ(got, pt);
+}
+
+// An MC_SECURE_AEAD the build does not know is a configuration error, not a
+// silent default.
+TEST(CryptoTest2, UnknownAeadFailsClosed) {
+    setenv("MC_SECURE_MODE", "1", 1);
+    for (const char* v : {"aes-128-gcm", "chacha", "AES-256-GCM-SIV"}) {
+        SCOPED_TRACE(v);
+        setenv("MC_SECURE_AEAD", v, 1);
+        auto cfg = SecureConfig::FromEnv();
+        EXPECT_FALSE(cfg.switch_error.empty());
+        cfg.key_inline = std::string(64, 'a');
+        auto ctx = SecureContext::CreateForTesting(cfg, nullptr);
+        EXPECT_TRUE(ctx->failed());
+    }
+    for (const char* v : {"", "aes-256-gcm", "AES-256-GCM", "chacha20-poly1305"}) {
+        SCOPED_TRACE(v);
+        setenv("MC_SECURE_AEAD", v, 1);
+        EXPECT_TRUE(SecureConfig::FromEnv().switch_error.empty());
+    }
+    unsetenv("MC_SECURE_AEAD");
+    unsetenv("MC_SECURE_MODE");
 }
 
 TEST(CryptoTest2, ForkedChildDrawsANewSalt) {

@@ -87,8 +87,14 @@ jobs:
           mooncake_client mooncake_master
       shell: bash
 
+    # tcp_transport_test registers its segment with the HTTP metadata server, as in ci.yml.
+    - name: Start Metadata Server
+      uses: ./.github/actions/setup-metadata-server
+
     # tcp_cuda_staging_test's GPU cases skip on runners without a GPU; its host paths still run.
     - name: Run the patched tests
+      env:
+        MC_METADATA_SERVER: http://127.0.0.1:8080/metadata
       run: |
         ctest --test-dir build --output-on-failure --no-tests=error -R \
           '^(dummy_client_restart_test|uds_transport_test|dummy_client_get_buffer_test|dummy_client_probe_key_test|dummy_client_object_checksum_test|tcp_cuda_staging_test|tcp_transport_test)$'

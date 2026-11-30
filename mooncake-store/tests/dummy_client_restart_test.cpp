@@ -16,6 +16,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <sys/mman.h>
 #include <unistd.h>
 #include <vector>
 
@@ -752,6 +753,58 @@ TEST_F(DummyClientRestartTest, TeardownDuringStalledIpcIsPrompt) {
     dummy_client_.reset();
     release = true;
     staller.stop();
+}
+
+// A dummy that dies after registering memory but before its first ping must
+// still expire: the registration itself starts the expiry clock. Simulated
+// with a raw IPC registration under a client id that never pings.
+TEST_F(DummyClientRestartTest, RegistrationWithoutPingExpires) {
+    ASSERT_TRUE(SetupStack(/*with_instance_id=*/true));
+    ASSERT_EQ(real_client_->start_dummy_client_monitor(), 0);
+    const UUID ghost{0x6768'6f73'7400'0001ULL, 0x6768'6f73'7400'0002ULL};
+    constexpr size_t kSize = 4 * kMB;
+    int memfd = memfd_create("ghost_dummy", MFD_CLOEXEC);
+    ASSERT_GE(memfd, 0);
+    ASSERT_EQ(ftruncate(memfd, kSize), 0);
+    void *base =
+        mmap(nullptr, kSize, PROT_READ | PROT_WRITE, MAP_SHARED, memfd, 0);
+    ASSERT_NE(base, MAP_FAILED);
+    {
+        auto connection = UdsConnector(ipc_path_).connect();
+        ASSERT_TRUE(connection) << connection.error();
+        IpcRequestType type = IPC_SHM_REGISTER;
+        ASSERT_EQ((*connection)->sendRaw(&type, sizeof(type)), 0);
+        ShmRegisterRequest req{};
+        req.client_id_first = ghost.first;
+        req.client_id_second = ghost.second;
+        req.dummy_base_addr = reinterpret_cast<uintptr_t>(base);
+        req.shm_size = kSize;
+        req.device_id = kInvalidPhysicalDeviceId;
+        req.is_local_buffer = true;
+        ASSERT_EQ((*connection)->sendFd(memfd, &req, sizeof(req)), 0);
+        int status = -1;
+        ASSERT_EQ((*connection)->recvRaw(&status, sizeof(status)), 0);
+        ASSERT_EQ(status, 0);
+    }
+    const auto ghost_base = reinterpret_cast<uint64_t>(base);
+    ASSERT_TRUE(
+        real_client_->is_shm_mapped_internal(ghost_base, ghost).value_or(
+            false));
+
+    const double gone = SecondsUntil(
+        [&] {
+            auto mapped = real_client_->is_shm_mapped_internal(ghost_base,
+                                                               ghost);
+            return mapped.has_value() && !mapped.value();
+        },
+        30.0);
+    ASSERT_GE(gone, 0) << "a registered client that never pinged never expired";
+    EXPECT_GE(gone, 8.0) << "expired before its TTL";
+
+    // The live dummy, which pings, is unaffected.
+    EXPECT_EQ(Put("live-after-ghost"), 0);
+    munmap(base, kSize);
+    close(memfd);
 }
 
 // Tearing a dummy down while it is trying to reconnect stops the

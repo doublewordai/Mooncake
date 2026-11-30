@@ -9204,6 +9204,15 @@ void RealClient::handle_ipc_shm_register(UdsConnection &connection) {
                 self->active_registrations_.erase(it);
             }
             self->registration_ended_at_[id] = std::chrono::steady_clock::now();
+            // Enroll the client in expiry tracking as a ping does (expiry =
+            // registration end + TTL). Without this a dummy that dies after
+            // registering but before its first ping was never a candidate for
+            // expiry, and its mappings stayed for the RealClient's lifetime.
+            PodUUID pod_client_id = {id.first, id.second};
+            if (!self->dummy_client_ping_queue_.push(pod_client_id)) {
+                LOG(ERROR) << "client_id=" << id
+                           << ", error=dummy_client_ping_queue_full";
+            }
         }
     } lease_end{this, client_id};
     if (const int64_t delay_ms = ipc_registration_delay_ms_.load();

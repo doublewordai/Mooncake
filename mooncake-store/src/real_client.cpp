@@ -9081,29 +9081,34 @@ void RealClient::dummy_client_monitor_func() {
                 now + std::chrono::seconds(dummy_client_live_ttl_sec_);
         }
 
-        // Find out expired clients
-        std::vector<UUID> expired_clients;
-        for (auto it = client_ttl.begin(); it != client_ttl.end();) {
-            if (it->second < now) {
-                LOG(INFO) << "client_id=" << it->first
-                          << ", action=client_expired";
-                expired_clients.push_back(it->first);
-                it = client_ttl.erase(it);
-            } else {
-                ++it;
-            }
+        // Expire clients whose TTL passed, unless a registration lease
+        // keeps them alive. The decision and the unmap are made under the
+        // lease mutex, so no registration starts in between.
+        const auto ttl = std::chrono::seconds(dummy_client_live_ttl_sec_);
+        std::vector<UUID> candidates;
+        for (const auto &[client_id, deadline] : client_ttl) {
+            if (deadline < now) candidates.push_back(client_id);
         }
-
-        // Update the client status to NEED_REMOUNT
-        if (!expired_clients.empty()) {
-            for (auto &client_id : expired_clients) {
-                // Unmap mapped_shms associated with this client
-                if (globalConfig().ascend_agent_mode) {
-                    ascend_unmap_shm_internal(client_id);
-                } else {
-                    unmap_shm_internal(client_id);
-                }
+        for (const auto &client_id : candidates) {
+            std::lock_guard<std::mutex> lease(registration_lease_mutex_);
+            if (active_registrations_.count(client_id)) {
+                client_ttl[client_id] = now + ttl;
+                continue;
             }
+            auto ended = registration_ended_at_.find(client_id);
+            if (ended != registration_ended_at_.end() &&
+                ended->second + ttl > now) {
+                client_ttl[client_id] = ended->second + ttl;
+                continue;
+            }
+            LOG(INFO) << "client_id=" << client_id
+                      << ", action=client_expired";
+            client_ttl.erase(client_id);
+            if (ended != registration_ended_at_.end()) {
+                registration_ended_at_.erase(ended);
+            }
+            // Unmap mapped_shms associated with this client
+            (void)unmap_client_context(client_id);
         }
 
         std::this_thread::sleep_for(
@@ -9183,6 +9188,29 @@ void RealClient::handle_ipc_shm_register(UdsConnection &connection) {
     }
 
     UUID client_id{req.client_id_first, req.client_id_second};
+    // Hold a registration lease for the whole exchange (see
+    // registration_lease_mutex_); its end counts as a sign of life.
+    {
+        std::lock_guard<std::mutex> lease(registration_lease_mutex_);
+        ++active_registrations_[client_id];
+    }
+    struct LeaseEnd {
+        RealClient *self;
+        const UUID &id;
+        ~LeaseEnd() {
+            std::lock_guard<std::mutex> lease(self->registration_lease_mutex_);
+            auto it = self->active_registrations_.find(id);
+            if (it != self->active_registrations_.end() && --it->second <= 0) {
+                self->active_registrations_.erase(it);
+            }
+            self->registration_ended_at_[id] = std::chrono::steady_clock::now();
+        }
+    } lease_end{this, client_id};
+    if (const int64_t delay_ms = ipc_registration_delay_ms_.load();
+        delay_ms > 0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+    }
+
     // A dummy recovering from a lost or doubtful context registers a fresh
     // local buffer first. Its allocator must not share this client's context
     // with an older one: outstanding handles of the old buffer would then be
@@ -9194,7 +9222,20 @@ void RealClient::handle_ipc_shm_register(UdsConnection &connection) {
         replaces_local_buffer(client_id, req.dummy_base_addr)) {
         LOG(INFO) << "client_id=" << client_id
                   << ", action=new_local_buffer_resets_context";
-        (void)unmap_shm_internal(client_id);
+        auto reset = unmap_client_context(client_id);
+        if (!reset && reset.error() != ErrorCode::INVALID_PARAMS) {
+            // The old context could not be torn down safely: refuse rather
+            // than build a new allocator beside it.
+            LOG(ERROR) << "client_id=" << client_id
+                       << ", error=context_reset_failed: "
+                       << toString(reset.error());
+            close(fd);
+            int status = -1;
+            if (connection.sendRaw(&status, sizeof(status)) != 0) return;
+            const uint64_t id = ipc_instance_id();
+            connection.sendRaw(&id, sizeof(id));
+            return;
+        }
     }
     auto result = map_shm_internal_with_device(
         fd, req.dummy_base_addr, req.shm_size, req.is_local_buffer,
@@ -9207,6 +9248,14 @@ void RealClient::handle_ipc_shm_register(UdsConnection &connection) {
     // reads only the status and closes the connection.
     const uint64_t id = ipc_instance_id();
     connection.sendRaw(&id, sizeof(id));
+}
+
+tl::expected<void, ErrorCode> RealClient::unmap_client_context(
+    const UUID &client_id) {
+    if (globalConfig().ascend_agent_mode) {
+        return ascend_unmap_shm_internal(client_id);
+    }
+    return unmap_shm_internal(client_id);
 }
 
 bool RealClient::replaces_local_buffer(const UUID &client_id,

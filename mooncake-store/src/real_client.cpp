@@ -4423,20 +4423,12 @@ RealClient::batch_acquire_buffer_dummy(const std::vector<std::string> &keys,
     }
 #endif
 
-    // Use batch_get_buffer_internal with dummy's allocator. Hold our own
-    // reference: the context may be erased while the lock is released.
-    auto allocator = ctx_it->second.client_buffer_allocator;
-    lock.unlock();
-    auto handles = batch_get_buffer_internal(keys, allocator);
-    lock.lock();
-
-    // Re-validate context after re-lock
-    ctx_it = shm_contexts_.find(client_id);
-    if (ctx_it == shm_contexts_.end()) {
-        for (auto &r : results)
-            r = tl::make_unexpected(ErrorCode::CLIENT_NOT_FOUND);
-        return results;
-    }
+    // Read with the lock held, as acquire_buffer_dummy does: the reads write
+    // into this context's mapped buffers, which unmapping the context (TTL
+    // expiry, a new local buffer) would otherwise free underneath them, and
+    // the results are published into this same context.
+    auto handles =
+        batch_get_buffer_internal(keys, ctx_it->second.client_buffer_allocator);
     auto &ctx = ctx_it->second;
 
     for (size_t i = 0; i < keys.size(); ++i) {
@@ -9159,6 +9151,8 @@ int RealClient::start_ipc_server() {
             handle_ipc_shm_register(connection);
         } else if (req_type == IPC_SHM_FD_REQUEST) {
             handle_ipc_shm_fd_request(connection);
+        } else if (req_type == IPC_SHM_FD_REQUEST_V2) {
+            handle_ipc_shm_fd_request(connection, /*with_instance_id=*/true);
         } else {
             LOG(ERROR) << "Unknown IPC request type: " << req_type;
         }
@@ -9189,19 +9183,49 @@ void RealClient::handle_ipc_shm_register(UdsConnection &connection) {
     }
 
     UUID client_id{req.client_id_first, req.client_id_second};
+    // A dummy recovering from a lost or doubtful context registers a fresh
+    // local buffer first. Its allocator must not share this client's context
+    // with an older one: outstanding handles of the old buffer would then be
+    // in the same context as new allocations. Start the context over, which
+    // also drops every mapping of the old one (the dummy re-registers its
+    // other buffers next). Re-registering the same local buffer stays a
+    // no-op, as older dummies expect.
+    if (req.is_local_buffer &&
+        replaces_local_buffer(client_id, req.dummy_base_addr)) {
+        LOG(INFO) << "client_id=" << client_id
+                  << ", action=new_local_buffer_resets_context";
+        (void)unmap_shm_internal(client_id);
+    }
     auto result = map_shm_internal_with_device(
         fd, req.dummy_base_addr, req.shm_size, req.is_local_buffer,
         req.device_id, client_id);
 
     int status = result.has_value() ? 0 : -1;
     if (connection.sendRaw(&status, sizeof(status)) != 0) return;
-    // Then this process's instance id, so the dummy can check that every
-    // registration of a replay reached the RealClient it talks RPC to. An
-    // older dummy reads only the status and closes the connection.
-    connection.sendRaw(&instance_id_, sizeof(instance_id_));
+    // Then this process's instance id, so the dummy can check that the
+    // registration reached the RealClient it talks RPC to. An older dummy
+    // reads only the status and closes the connection.
+    const uint64_t id = ipc_instance_id();
+    connection.sendRaw(&id, sizeof(id));
 }
 
-void RealClient::handle_ipc_shm_fd_request(UdsConnection &connection) {
+bool RealClient::replaces_local_buffer(const UUID &client_id,
+                                       uint64_t dummy_base_addr) {
+    std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
+    auto it = shm_contexts_.find(client_id);
+    if (it == shm_contexts_.end() || !it->second.client_buffer_allocator) {
+        return false;
+    }
+    for (const auto &shm : it->second.mapped_shms) {
+        if (shm.dummy_base_addr == static_cast<uintptr_t>(dummy_base_addr)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void RealClient::handle_ipc_shm_fd_request(UdsConnection &connection,
+                                           bool with_instance_id) {
     ShmFdRequest req;
     if (connection.recvRaw(&req, sizeof(req)) != 0) {
         LOG(ERROR) << "Failed to read ShmFdRequest payload";
@@ -9211,6 +9235,21 @@ void RealClient::handle_ipc_shm_fd_request(UdsConnection &connection) {
     ShmFdResponse resp{};
     resp.status = -1;
     resp.shm_size = 0;
+    // V2 responses also carry this instance's id.
+    auto reply = [&](int fd) {
+        if (with_instance_id) {
+            ShmFdResponseV2 v2{};
+            v2.status = resp.status;
+            v2.shm_size = resp.shm_size;
+            const uint64_t fd_override =
+                hot_cache_fd_instance_id_override_.load();
+            v2.instance_id = fd_override != 0 ? fd_override : ipc_instance_id();
+            return fd >= 0 ? connection.sendFd(fd, &v2, sizeof(v2))
+                           : connection.sendRaw(&v2, sizeof(v2));
+        }
+        return fd >= 0 ? connection.sendFd(fd, &resp, sizeof(resp))
+                       : connection.sendRaw(&resp, sizeof(resp));
+    };
 
     // Validate client_id against registered dummy clients
     UUID client_id{req.client_id_first, req.client_id_second};
@@ -9219,7 +9258,7 @@ void RealClient::handle_ipc_shm_fd_request(UdsConnection &connection) {
         if (shm_contexts_.find(client_id) == shm_contexts_.end()) {
             LOG(ERROR) << "Unregistered client_id in fd request: "
                        << client_id.first << ":" << client_id.second;
-            connection.sendRaw(&resp, sizeof(resp));
+            reply(-1);
             return;
         }
     }
@@ -9227,13 +9266,13 @@ void RealClient::handle_ipc_shm_fd_request(UdsConnection &connection) {
     // Currently only SHM_SEG_HOT_CACHE is supported
     if (req.segment_type != SHM_SEG_HOT_CACHE) {
         LOG(ERROR) << "Unknown segment_type: " << req.segment_type;
-        connection.sendRaw(&resp, sizeof(resp));
+        reply(-1);
         return;
     }
 
     if (!client_ || !client_->IsHotCacheEnabled()) {
         LOG(ERROR) << "Hot cache not available for fd request";
-        connection.sendRaw(&resp, sizeof(resp));
+        reply(-1);
         return;
     }
 
@@ -9241,14 +9280,14 @@ void RealClient::handle_ipc_shm_fd_request(UdsConnection &connection) {
     auto seg = hot_cache->GetShmSegment();
     if (!seg || seg->fd < 0) {
         LOG(ERROR) << "Hot cache shm segment not available";
-        connection.sendRaw(&resp, sizeof(resp));
+        reply(-1);
         return;
     }
 
     resp.status = 0;
     resp.shm_size = seg->size;
 
-    if (connection.sendFd(seg->fd, &resp, sizeof(resp)) < 0) {
+    if (reply(seg->fd) < 0) {
         LOG(ERROR) << "Failed to send hot cache fd to dummy client";
     }
 }

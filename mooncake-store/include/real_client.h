@@ -951,6 +951,16 @@ class RealClient : public PyClient {
     // even when the restart is faster than one ping interval.
     tl::expected<uint64_t, ErrorCode> get_instance_id_internal();
     uint64_t instance_id() const { return instance_id_; }
+    // Test only: the instance id this RealClient reports over IPC (with a
+    // registration acknowledgement and a hot cache fd) instead of its own;
+    // 0 restores its own. Simulates an IPC peer that isn't the RPC peer.
+    void set_ipc_instance_id_for_testing(uint64_t id) {
+        ipc_instance_id_override_.store(id);
+    }
+    // Test only: likewise, for the id sent with the hot cache fd alone.
+    void set_hot_cache_fd_instance_id_for_testing(uint64_t id) {
+        hot_cache_fd_instance_id_override_.store(id);
+    }
 
     async_simple::coro::Lazy<
         tl::expected<BatchGetOffloadObjectResponse, ErrorCode>>
@@ -1372,7 +1382,19 @@ class RealClient : public PyClient {
     void stop_http_server();
 
     void handle_ipc_shm_register(UdsConnection &connection);
-    void handle_ipc_shm_fd_request(UdsConnection &connection);
+    void handle_ipc_shm_fd_request(UdsConnection &connection,
+                                   bool with_instance_id = false);
+    uint64_t ipc_instance_id() const {
+        const uint64_t override_id = ipc_instance_id_override_.load();
+        return override_id != 0 ? override_id : instance_id_;
+    }
+    std::atomic<uint64_t> ipc_instance_id_override_{0};
+    std::atomic<uint64_t> hot_cache_fd_instance_id_override_{0};
+    // A dummy registering a local buffer at a new address starts a new
+    // context: true when this client's context already has an allocator over
+    // a different buffer.
+    bool replaces_local_buffer(const UUID &client_id,
+                               uint64_t dummy_base_addr);
 
     void teardown_ascend_shm_buffer(MappedShm &shm);
     tl::expected<void, ErrorCode> setup_ascend_internal(

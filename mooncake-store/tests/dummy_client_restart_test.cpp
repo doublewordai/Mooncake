@@ -8,6 +8,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <memory>
@@ -21,6 +22,7 @@
 #include "dummy_client.h"
 #include "real_client.h"
 #include "test_server_helpers.h"
+#include "uds_transport.h"
 
 namespace mooncake {
 namespace testing {
@@ -422,47 +424,243 @@ TEST_F(DummyClientRestartTest, ReplacementByOlderAndNewerBuildRecovers) {
     }
 }
 
-// Two dummies in one process share ShmHelper's registry. Each re-registers
-// only its own segments: neither recovers with the other's local buffer.
-TEST_F(DummyClientRestartTest, TwoDummiesReplayOnlyTheirOwnSegments) {
+// Only one DummyClient may be set up per process: a second is refused with
+// a clear error, and works once the first is torn down.
+TEST_F(DummyClientRestartTest, SecondDummyInProcessIsRefused) {
     ASSERT_TRUE(SetupStack(/*with_instance_id=*/true));
+    second_dummy_ = std::make_shared<DummyClient>();
+    const std::string rpc = "127.0.0.1:" + std::to_string(rpc_port_);
+    EXPECT_NE(second_dummy_->setup_dummy(kPoolSize, kLocalBufSize, rpc,
+                                         ipc_path_),
+              0);
+    // The first is unaffected.
+    EXPECT_EQ(Put("first-still-works"), 0);
+
+    dummy_client_->tearDownAll();
+    dummy_client_.reset();
+    ASSERT_EQ(second_dummy_->setup_dummy(kPoolSize, kLocalBufSize, rpc,
+                                         ipc_path_),
+              0);
+    EXPECT_EQ(PutFill(*second_dummy_, "second-after", 4096, 's'), 0);
+}
+
+// Recovery while the RealClient still holds the context (nothing was lost,
+// e.g. a transient RPC failure) still never reinstalls the existing
+// allocator segment: a handle held across it keeps its bytes, and the old
+// segment is gone from the RealClient.
+TEST_F(DummyClientRestartTest, RecoveryNeverReinstallsTheAllocatorSegment) {
+    ASSERT_TRUE(SetupStack(/*with_instance_id=*/true));
+    constexpr size_t kSize = 256 * 1024;
+    ASSERT_EQ(PutFill(*dummy_client_, "keep-1", kSize, 'a'), 0);
+    auto held = dummy_client_->get_buffer("keep-1");
+    ASSERT_NE(held, nullptr);
+    void *old_base = dummy_client_->local_buffer_base();
+
+    dummy_client_->request_reregister_for_testing();
+    ASSERT_GE(SecondsUntil(
+                  [&] {
+                      return dummy_client_->local_buffer_base() != old_base &&
+                             PutFill(*dummy_client_, "keep-2", kSize, 'b') ==
+                                 0;
+                  },
+                  10.0),
+              0)
+        << "no recovery onto a fresh allocator segment";
+    auto old_mapped = real_client_->is_shm_mapped_internal(
+        reinterpret_cast<uint64_t>(old_base), dummy_client_->client_id());
+    ASSERT_TRUE(old_mapped.has_value());
+    EXPECT_FALSE(old_mapped.value())
+        << "the old allocator segment is still mapped by the RealClient";
+
+    auto second = dummy_client_->get_buffer("keep-2");
+    ASSERT_NE(second, nullptr);
+    EXPECT_TRUE(AllBytes(*second, 'b'));
+    EXPECT_TRUE(AllBytes(*held, 'a'));
+    held.reset();
+    ASSERT_EQ(PutFill(*dummy_client_, "keep-3", kSize, 'c'), 0);
+    auto third = dummy_client_->get_buffer("keep-3");
+    ASSERT_NE(third, nullptr);
+    EXPECT_TRUE(AllBytes(*third, 'c'));
+    EXPECT_TRUE(AllBytes(*second, 'b'));
+}
+
+// The RealClient drops the context in the middle of re-registration, right
+// after the fresh allocator segment was registered (controlled with the test
+// hook). The replay must notice and start over; it must not end with buffers
+// registered into a context that has no allocator.
+TEST_F(DummyClientRestartTest, ContextDroppedDuringReplayIsReplayedAgain) {
+    ASSERT_TRUE(SetupStack(/*with_instance_id=*/true));
+    constexpr size_t kSize = 64 * 1024;
+    ASSERT_EQ(PutFill(*dummy_client_, "mid-1", kSize, 'm'), 0);
+    auto held = dummy_client_->get_buffer("mid-1");
+    ASSERT_NE(held, nullptr);
+
+    std::atomic<int> drops{0};
+    auto real = real_client_;
+    const UUID id = dummy_client_->client_id();
+    dummy_client_->set_test_hook_for_testing([&, real, id](const char *point) {
+        if (std::string(point) == "after_local_registered" &&
+            drops.fetch_add(1) == 0) {
+            (void)real->unmap_shm_internal(id);
+        }
+    });
+    dummy_client_->request_reregister_for_testing();
+
+    ASSERT_GE(SecondsUntil(
+                  [&] {
+                      if (drops.load() == 0) return false;
+                      auto handle = dummy_client_->get_buffer("mid-1");
+                      return handle && AllBytes(*handle, 'm');
+                  },
+                  15.0),
+              0)
+        << "never recovered after a context drop during replay";
+    dummy_client_->set_test_hook_for_testing(nullptr);
+    EXPECT_GE(drops.load(), 2) << "the replay was not started over";
+    auto mapped = real_client_->is_shm_mapped_internal(
+        reinterpret_cast<uint64_t>(dummy_client_->local_buffer_base()), id);
+    ASSERT_TRUE(mapped.has_value());
+    EXPECT_TRUE(mapped.value());
+    ASSERT_EQ(PutFill(*dummy_client_, "mid-2", kSize, 'n'), 0);
+    auto second = dummy_client_->get_buffer("mid-2");
+    ASSERT_NE(second, nullptr);
+    EXPECT_TRUE(AllBytes(*second, 'n'));
+    EXPECT_TRUE(AllBytes(*held, 'm'));
+}
+
+// A registration acknowledged by an IPC peer that isn't the RPC peer is
+// rejected, on recovery as on setup: the dummy stays disconnected until the
+// acknowledgements match again.
+TEST_F(DummyClientRestartTest, MismatchedRegistrationAckIsRejected) {
+    ASSERT_TRUE(SetupStack(/*with_instance_id=*/true));
+    ASSERT_EQ(Put("before"), 0);
+
+    real_client_->set_ipc_instance_id_for_testing(0x1234);
+    dummy_client_->request_reregister_for_testing();
+    // Give the replay a few attempts: none may succeed.
+    std::this_thread::sleep_for(std::chrono::seconds(5));
+    EXPECT_NE(Put("during"), 0)
+        << "recovered although every acknowledgement named another instance";
+
+    // A fresh dummy can't set up against the mismatched peer either.
+    second_dummy_ = std::make_shared<DummyClient>();
+    dummy_client_->tearDownAll();
+    dummy_client_.reset();
+    EXPECT_NE(second_dummy_->setup_dummy(
+                  kPoolSize, kLocalBufSize,
+                  "127.0.0.1:" + std::to_string(rpc_port_), ipc_path_),
+              0);
+
+    real_client_->set_ipc_instance_id_for_testing(0);
     second_dummy_ = std::make_shared<DummyClient>();
     ASSERT_EQ(second_dummy_->setup_dummy(
                   kPoolSize, kLocalBufSize,
                   "127.0.0.1:" + std::to_string(rpc_port_), ipc_path_),
               0);
-    ASSERT_EQ(PutFill(*second_dummy_, "second-before", 4096, 's'), 0);
+    EXPECT_EQ(PutFill(*second_dummy_, "after", 4096, 'z'), 0);
+}
 
-    FastRestart(/*with_instance_id=*/true);
-    ASSERT_GE(SecondsUntilPutSucceeds("first-after-", 10.0), 0);
+// A hot cache fd whose sender names another instance is not mapped; reads
+// fall back to the allocator path with the right bytes.
+TEST_F(DummyClientRestartTest, HotCacheFdFromAnotherInstanceIsNotUsed) {
+    EnableHotCache();
+    ASSERT_TRUE(SetupStack(/*with_instance_id=*/true));
+    constexpr size_t kSize = 1 * kMB;
+    PutAndWarmOnRealClient("fd-check", kSize, 'F');
+    auto first = dummy_client_->get_buffer("fd-check");
+    ASSERT_NE(first, nullptr);
+    ASSERT_TRUE(dummy_client_->is_hot_cache_ptr(first->ptr()))
+        << "precondition: the hot cache is mapped and used";
+    first.reset();
+
+    real_client_->set_hot_cache_fd_instance_id_for_testing(0x5678);
+    dummy_client_->request_reregister_for_testing();
+    // Recovery completes (registrations are fine), but the fd is refused.
     ASSERT_GE(SecondsUntil(
                   [&] {
-                      return PutFill(*second_dummy_, "second-after", 4096,
-                                     's') == 0;
+                      auto handle = dummy_client_->get_buffer("fd-check");
+                      return handle && !dummy_client_->is_hot_cache_ptr(
+                                           handle->ptr()) &&
+                             AllBytes(*handle, 'F');
                   },
                   10.0),
               0);
+    for (int i = 0; i < 10; ++i) {
+        auto handle = dummy_client_->get_buffer("fd-check");
+        ASSERT_NE(handle, nullptr);
+        EXPECT_FALSE(dummy_client_->is_hot_cache_ptr(handle->ptr()));
+        EXPECT_TRUE(AllBytes(*handle, 'F'));
+    }
 
-    auto first_base =
-        reinterpret_cast<uint64_t>(dummy_client_->local_buffer_base());
-    auto second_base =
-        reinterpret_cast<uint64_t>(second_dummy_->local_buffer_base());
-    auto cross1 = real_client_->is_shm_mapped_internal(
-        second_base, dummy_client_->client_id());
-    auto cross2 = real_client_->is_shm_mapped_internal(
-        first_base, second_dummy_->client_id());
-    ASSERT_TRUE(cross1.has_value());
-    ASSERT_TRUE(cross2.has_value());
-    EXPECT_FALSE(cross1.value()) << "first dummy registered the second's segment";
-    EXPECT_FALSE(cross2.value()) << "second dummy registered the first's segment";
-    EXPECT_TRUE(real_client_
-                    ->is_shm_mapped_internal(first_base,
-                                             dummy_client_->client_id())
-                    .value_or(false));
-    EXPECT_TRUE(real_client_
-                    ->is_shm_mapped_internal(second_base,
-                                             second_dummy_->client_id())
-                    .value_or(false));
+    real_client_->set_hot_cache_fd_instance_id_for_testing(0);
+    dummy_client_->request_reregister_for_testing();
+    EXPECT_GE(SecondsUntil(
+                  [&] {
+                      auto handle = dummy_client_->get_buffer("fd-check");
+                      return handle &&
+                             dummy_client_->is_hot_cache_ptr(handle->ptr()) &&
+                             AllBytes(*handle, 'F');
+                  },
+                  10.0),
+              0);
+}
+
+// Handles may outlive their DummyClient (Python keeps them after dropping
+// the store): they keep their bytes, and releasing them afterwards is a
+// no-op rather than a call into a destroyed client.
+TEST_F(DummyClientRestartTest, HandlesOutliveTheirDummyClient) {
+    EnableHotCache();
+    ASSERT_TRUE(SetupStack(/*with_instance_id=*/true));
+    constexpr size_t kSize = 1 * kMB;
+    ASSERT_EQ(PutFill(*dummy_client_, "outlive-alloc", 64 * 1024, 'o'), 0);
+    auto alloc_handle = dummy_client_->get_buffer("outlive-alloc");
+    ASSERT_NE(alloc_handle, nullptr);
+    PutAndWarmOnRealClient("outlive-hot", kSize, 'h');
+    auto hot_handle = dummy_client_->get_buffer("outlive-hot");
+    ASSERT_NE(hot_handle, nullptr);
+    ASSERT_TRUE(dummy_client_->is_hot_cache_ptr(hot_handle->ptr()));
+
+    dummy_client_->tearDownAll();
+    dummy_client_.reset();  // destroyed
+
+    EXPECT_TRUE(AllBytes(*alloc_handle, 'o'));
+    EXPECT_TRUE(AllBytes(*hot_handle, 'h'));
+    alloc_handle.reset();  // must not touch the destroyed client
+    hot_handle.reset();
+}
+
+// A RealClient whose IPC side accepts and then stalls must not hold
+// teardown: the exchange in progress is shut down.
+TEST_F(DummyClientRestartTest, TeardownDuringStalledIpcIsPrompt) {
+    ASSERT_TRUE(SetupStack(/*with_instance_id=*/true));
+    ASSERT_EQ(Put("before"), 0);
+
+    // Swap the RealClient's IPC listener for one that accepts and stalls.
+    real_client_->stop_ipc_server();
+    std::atomic<bool> release{false};
+    std::atomic<int> stalled{0};
+    UdsAcceptor staller(ipc_path_);
+    staller.registerHandler([&](UdsConnection &) {
+        stalled.fetch_add(1);
+        for (int i = 0; i < 600 && !release.load(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+    });
+    ASSERT_TRUE(staller.start());
+
+    dummy_client_->request_reregister_for_testing();
+    ASSERT_GE(SecondsUntil([&] { return stalled.load() > 0; }, 10.0), 0)
+        << "re-registration never reached the stalled peer";
+
+    auto t0 = std::chrono::steady_clock::now();
+    EXPECT_EQ(dummy_client_->tearDownAll(), 0);
+    const double took = std::chrono::duration<double>(
+                            std::chrono::steady_clock::now() - t0)
+                            .count();
+    EXPECT_LT(took, 10.0) << "teardown waited on a stalled IPC peer";
+    dummy_client_.reset();
+    release = true;
+    staller.stop();
 }
 
 // Tearing a dummy down while it is trying to reconnect stops the

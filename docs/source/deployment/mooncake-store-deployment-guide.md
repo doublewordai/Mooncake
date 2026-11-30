@@ -1386,11 +1386,26 @@ mooncake_client --ipc_socket_path=/run/mooncake/client.sock --ipc_socket_mode=06
 export MOONCAKE_IPC_SOCKET_PATH=/run/mooncake/client.sock
 ```
 
-On startup the real client removes a stale socket file left at the path by a
-previous run. It refuses to start if the path is a regular file or directory,
-or if another process is still listening on it. It removes the socket file when
-it stops. Both sides log whether they use an abstract name or a filesystem
-path.
+On startup the real client takes an advisory lock on `<path>.lock`, which it
+holds until it has removed the socket file at shutdown. It waits up to 10
+seconds for a previous real client to release the lock, then refuses to start.
+Under the lock it removes a stale socket file left at the path by a previous
+run, but only if connecting to it is refused. It refuses to start if the path
+is a regular file or directory, if another process is still listening on it,
+or if it cannot tell (for example, a full accept backlog or no permission to
+connect). Both sides log whether they use an abstract name or a filesystem
+path. Leave the lock file in place. A real client running as a different user
+than the one that created it cannot open it.
+
+**Restarts:** a dummy client notices a restarted real client from its
+instance id, or from a `CLIENT_NOT_FOUND` answer, and registers its memory
+again. Each recovery registers a fresh allocator buffer and maps the hot cache
+again. Buffers handed out before the recovery keep their contents until they
+are released, and are never reused by the new allocator. Run one dummy client
+per process: a second `setup_dummy` in the same process fails until the first
+is torn down. A dummy client of this version works with a real client of the
+same version or of upstream 0.3.14, but not with test builds of the
+filesystem-socket change from before this version.
 
 **Security:** any process that can connect to the socket can register memory
 with the real client. The socket is created with `--ipc_socket_mode` (default

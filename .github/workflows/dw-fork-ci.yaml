@@ -78,12 +78,12 @@ jobs:
     - name: Configure CUDA driver runtime
       uses: ./.github/actions/setup-cuda-runtime
 
-    # One job per core: on a cache miss (a changed store header) the heavy
-    # store and test units at -j128 exhaust the runner's memory and it is
-    # killed (exit 143).
+    # Two jobs: on a cache miss (a changed store header) the heavy store and
+    # test units exhaust the runner's memory at -j128, and still at times at
+    # one job per core; the runner is then killed (exit 143).
     - name: Build the patched tests and binaries
       run: |
-        cmake --build build --parallel "$(nproc)" --target \
+        cmake --build build --parallel 2 --target \
           dummy_client_restart_test uds_transport_test \
           dummy_client_get_buffer_test dummy_client_probe_key_test \
           tcp_cuda_staging_test tcp_transport_test \

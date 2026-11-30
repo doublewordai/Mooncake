@@ -185,6 +185,9 @@ constexpr bool can_invoke_when_disconnected() {
                               decltype(&RealClient::is_shm_mapped_internal)>> ||
            std::is_same_v<Method,
                           std::remove_reference_t<
+                              decltype(&RealClient::unmap_shm_internal)>> ||
+           std::is_same_v<Method,
+                          std::remove_reference_t<
                               decltype(&RealClient::ascend_shm_internal)>> ||
            std::is_same_v<Method,
                           std::remove_reference_t<
@@ -2433,6 +2436,11 @@ bool DummyClient::reregister_and_restore() {
     // the RealClient restarted, forgot this dummy, or never lost it.
     std::shared_ptr<LocalSegment> fresh;
     if (auto old = current_local_segment()) {
+        // Drop whatever context this RealClient still holds for us first.
+        // A current RealClient also does this when the fresh segment arrives;
+        // an older one (upstream 0.3.14) would refuse a second allocator
+        // segment in a live context. Missing context: nothing to drop.
+        (void)invoke_rpc<&RealClient::unmap_shm_internal, void>(client_id_);
         fresh = create_local_segment(old->size);
         if (!fresh) return false;
         auto fresh_shm = shm_helper_->get_shm(fresh->base);

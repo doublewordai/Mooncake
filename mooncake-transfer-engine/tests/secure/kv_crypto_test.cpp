@@ -150,10 +150,10 @@ TEST_P(CryptoTest, OpenAcrossPrivateChunksAndInPlace) {
         off += len;
     }
     outs.push_back({got.data() + off, n - off});
-    ASSERT_EQ(opener.Open({sealed.bytes.data(), sealed.bytes.size()},
-                          Purpose::kTransfer, {"c", 1}, outs.data(),
-                          outs.size()),
-              Error::kOk);
+    ASSERT_EQ(
+        opener.Open({sealed.bytes.data(), sealed.bytes.size()},
+                    Purpose::kTransfer, {"c", 1}, outs.data(), outs.size()),
+        Error::kOk);
     EXPECT_EQ(got, pt);
     // In place: the plaintext overwrites the ciphertext it came from.
     MutableSpan in_place{sealed.bytes.data() + kHeaderSize, n};
@@ -318,8 +318,8 @@ TEST(CryptoTest2, CounterExhaustionRedrawsSalt) {
 TEST(CryptoTest2, ByteLimitRedrawsSalt) {
     auto ring = Ring({8});
     Error e;
-    auto s = Sealer::Create(ring, Purpose::kStoreObject, Algorithm::kAes256Gcm,
-                            &e);
+    auto s =
+        Sealer::Create(ring, Purpose::kStoreObject, Algorithm::kAes256Gcm, &e);
     Opener o(ring);
     auto pt = Random(1000);
     auto first = SealOne(*s, pt, "k");
@@ -351,7 +351,8 @@ TEST(CryptoTest2, UnknownAeadFailsClosed) {
         auto ctx = SecureContext::CreateForTesting(cfg, nullptr);
         EXPECT_TRUE(ctx->failed());
     }
-    for (const char* v : {"", "aes-256-gcm", "AES-256-GCM", "chacha20-poly1305"}) {
+    for (const char* v :
+         {"", "aes-256-gcm", "AES-256-GCM", "chacha20-poly1305"}) {
         SCOPED_TRACE(v);
         setenv("MC_SECURE_AEAD", v, 1);
         EXPECT_TRUE(SecureConfig::FromEnv().switch_error.empty());

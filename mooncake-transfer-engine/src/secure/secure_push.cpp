@@ -653,7 +653,8 @@ const char* PushStageName(PushStage s) {
         case PushStage::kSealWait: return "wait_seal";
         case PushStage::kWriteWait: return "wait_write";
         case PushStage::kAckWait: return "wait_ack";
-        case PushStage::kPush: return "push";
+        case PushStage::kPush:
+            return "push";
         case PushStage::kOpen: return "open";
         case PushStage::kH2D: return "h2d";
         default: return "?";
@@ -1018,16 +1019,15 @@ struct SecurePushService::Receiver {
                 Release(R.lease_id);
                 R.lease_id = 0;
                 if (VLOG_IS_ON(1))
-                    VLOG(1) << "secure push rx: "
-                            << R.bytes.load(std::memory_order_relaxed)
-                            << " B in "
-                            << R.segs.load(std::memory_order_relaxed)
-                            << " segments in " << Ms(NsSince(R.first))
-                            << " ms since the first commit; sum/max ms: "
-                               "open "
-                            << Ms(R.open)
-                            << ", h2d " << Ms(R.h2d) << " (node "
-                            << svc->numa_node_ << ")";
+                    VLOG(1)
+                        << "secure push rx: "
+                        << R.bytes.load(std::memory_order_relaxed) << " B in "
+                        << R.segs.load(std::memory_order_relaxed)
+                        << " segments in " << Ms(NsSince(R.first))
+                        << " ms since the first commit; sum/max ms: "
+                           "open "
+                        << Ms(R.open) << ", h2d " << Ms(R.h2d) << " (node "
+                        << svc->numa_node_ << ")";
                 R.open.Reset();
                 R.h2d.Reset();
                 R.segs.store(0, std::memory_order_relaxed);
@@ -1059,8 +1059,8 @@ struct SecurePushService::Receiver {
         std::string frame, body;
         // Bound to this receiver's boot id: a request sealed for an earlier
         // run of this receiver (same name) does not open here.
-        const std::string req_aad = Aad(kAadReq, svc->fabric_.local_name,
-                                        boot.data(), boot.size());
+        const std::string req_aad =
+            Aad(kAadReq, svc->fabric_.local_name, boot.data(), boot.size());
         const auto handshake_deadline =
             c->accepted + std::chrono::milliseconds(o.handshake_timeout_ms);
         auto push_ready = [&](const std::string& header, std::string reply,
@@ -1710,8 +1710,7 @@ std::shared_ptr<SecurePushService::Peer> SecurePushService::Discover(
     auto peer = std::make_shared<Peer>();
     peer->name = desc->name;
     peer->idle_ms = std::max(1, opt_.idle_timeout_ms / 2);
-    if (!LookupP2dEndpoint(desc->name, &peer->host, &peer->port,
-                           &peer->boot)) {
+    if (!LookupP2dEndpoint(desc->name, &peer->host, &peer->port, &peer->boot)) {
         if (force)
             LOG(ERROR) << "secure push: no secure receiver found on segment "
                        << desc->name
@@ -1742,14 +1741,14 @@ std::shared_ptr<SecurePushService::Peer> SecurePushService::Discover(
             return nullptr;
         }
     }
-    bool ok = SealControl(w.str(),
-                          Aad(kAadReq, desc->name, peer->boot.data(),
-                              peer->boot.size()),
-                          &frame, peer->sealer.get()) &&
-              SendFrame(fd, frame) && RecvFrame(fd, &reply) &&
-              OpenControl(reply,
-                          Aad(kAadResp, desc->name, frame.data(), kHeaderSize),
-                          &body, &info);
+    bool ok =
+        SealControl(
+            w.str(),
+            Aad(kAadReq, desc->name, peer->boot.data(), peer->boot.size()),
+            &frame, peer->sealer.get()) &&
+        SendFrame(fd, frame) && RecvFrame(fd, &reply) &&
+        OpenControl(reply, Aad(kAadResp, desc->name, frame.data(), kHeaderSize),
+                    &body, &info);
     Reader r(body.data(), body.size());
     uint8_t type = 0;
     int32_t st = -1;
@@ -2085,10 +2084,10 @@ bool SecurePushService::RunJob(Job& job) {
     std::deque<std::string> pending;
     auto send = [&](const std::string& body) {
         std::string frame;
-        if (!SealControl(body,
-                         Aad(kAadReq, peer->name, peer->boot.data(),
-                             peer->boot.size()),
-                         &frame, peer->sealer.get()))
+        if (!SealControl(
+                body,
+                Aad(kAadReq, peer->name, peer->boot.data(), peer->boot.size()),
+                &frame, peer->sealer.get()))
             return false;
         if (hooks_.on_frame_sent) hooks_.on_frame_sent(frame);
         pending.push_back(frame.substr(0, kHeaderSize));

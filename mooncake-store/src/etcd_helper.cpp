@@ -401,8 +401,7 @@ ErrorCode EtcdHelper::PutWithTtl(const char* key, const size_t key_size,
     GoInt64 go_lease_id = 0;
     int ret = EtcdStorePutWithTTLWrapper(
         const_cast<char*>(key), (int)key_size, const_cast<char*>(value),
-        (int)value_size, static_cast<GoInt64>(ttl_sec), &go_lease_id,
-        &err_msg);
+        (int)value_size, static_cast<GoInt64>(ttl_sec), &go_lease_id, &err_msg);
     if (ret != 0) {
         LOG(ERROR) << "key=" << std::string(key, key_size)
                    << ", ttl=" << ttl_sec << ", error=" << err_msg;

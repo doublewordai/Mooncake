@@ -201,10 +201,9 @@ TEST_F(RpcAuthTest, StaleTokenIsRefused) {
     const std::string bound = secure::RpcBound(
         coro_rpc::func_id<&Store::Put>(),
         secure::RpcArgsDigest<&Store::Put>(std::string("k")), ServerId());
-    const std::string token =
-        ca::MakeTagAtForTesting(ca::Domain::kRpcRequest, bound,
-                                NowMs() - 6000) +
-        ServerId();
+    const std::string token = ca::MakeTagAtForTesting(ca::Domain::kRpcRequest,
+                                                      bound, NowMs() - 6000) +
+                              ServerId();
     EXPECT_EQ(PutWith(client, token), secure::kUnauthenticated);
     EXPECT_EQ(store.puts.load(), 0);
 }
@@ -221,8 +220,7 @@ TEST_F(RpcAuthTest, TagForAnotherServerIsRefused) {
          {"127.0.0.1:" + other_port, "10.0.0.1:" + std::to_string(port_),
           "*:" + other_port}) {
         SCOPED_TRACE(id);
-        EXPECT_EQ(PutWith(client, PutToken("k", id)),
-                  secure::kUnauthenticated);
+        EXPECT_EQ(PutWith(client, PutToken("k", id)), secure::kUnauthenticated);
     }
     EXPECT_EQ(store.puts.load(), 0);
     // A token whose appended id was swapped after tagging is refused too.
@@ -249,10 +247,9 @@ TEST_F(RpcAuthTest, TagMadeBeforeTheServerStartedIsRefused) {
     const std::string bound = secure::RpcBound(
         coro_rpc::func_id<&Store::Put>(),
         secure::RpcArgsDigest<&Store::Put>(std::string("k")), ServerId());
-    const std::string before =
-        ca::MakeTagAtForTesting(ca::Domain::kRpcRequest, bound,
-                                NowMs() - 1000) +
-        ServerId();
+    const std::string before = ca::MakeTagAtForTesting(ca::Domain::kRpcRequest,
+                                                       bound, NowMs() - 1000) +
+                               ServerId();
     EXPECT_EQ(PutWith(client, before), secure::kUnauthenticated);
     EXPECT_EQ(PutWith(client, PutToken()), 0);
     EXPECT_EQ(store.puts.load(), 1);
@@ -261,7 +258,8 @@ TEST_F(RpcAuthTest, TagMadeBeforeTheServerStartedIsRefused) {
 TEST(RpcServerIdTest, ClientsNameTheServerTheyDialed) {
     EXPECT_EQ("127.0.0.1:50051",
               secure::RpcServerIdForTarget("127.0.0.1", "50051"));
-    EXPECT_EQ("10.0.0.1:7", secure::RpcServerIdForTarget("::ffff:10.0.0.1", "7"));
+    EXPECT_EQ("10.0.0.1:7",
+              secure::RpcServerIdForTarget("::ffff:10.0.0.1", "7"));
     EXPECT_EQ("[::1]:5", secure::RpcServerIdForTarget("[::1]", "5"));
     EXPECT_EQ("[::1]:5", secure::RpcServerIdForTarget("::1", "5"));
     EXPECT_EQ("*:5", secure::RpcServerIdForTarget("localhost", "5"));
@@ -280,8 +278,8 @@ TEST_F(RpcAuthTest, TokenForAnotherFunctionIsRefused) {
     coro_rpc::coro_rpc_client client;
     ASSERT_NO_FATAL_FAILURE(Connect(client));
     const std::string token = secure::MakeRpcToken(
-        coro_rpc::func_id<&Store::Other>(), secure::RpcArgsDigest<&Store::Other>(),
-        ServerId());
+        coro_rpc::func_id<&Store::Other>(),
+        secure::RpcArgsDigest<&Store::Other>(), ServerId());
     EXPECT_EQ(PutWith(client, token), secure::kUnauthenticated);
     EXPECT_EQ(store.puts.load(), 0);
 }
@@ -416,8 +414,8 @@ TEST_F(RpcAuthTest, MasterAdminServerIsLoopbackOnly) {
     auto m = metrics.get(base + "/metrics");
     EXPECT_EQ(m.status, 200);
     // Control-auth's replay cache is on the master's /metrics.
-    EXPECT_NE(std::string(m.resp_body).find(
-                  "mooncake_control_auth_replay_cache_capacity"),
+    EXPECT_NE(std::string(m.resp_body)
+                  .find("mooncake_control_auth_replay_cache_capacity"),
               std::string::npos);
     coro_http::coro_http_client query;
     auto q = query.get(base + "/query_key?key=absent");

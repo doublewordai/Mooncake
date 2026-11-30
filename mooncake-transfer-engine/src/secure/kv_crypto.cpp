@@ -628,8 +628,7 @@ Error Sealer::Seal(const ConstSpan* plaintext, size_t count, ConstSpan aad,
                     g_fork_generation.load(std::memory_order_relaxed) ||
                 state_->counter.load(std::memory_order_relaxed) >=
                     kCounterLimit ||
-                state_->bytes.load(std::memory_order_relaxed) >=
-                    kBytesLimit) {
+                state_->bytes.load(std::memory_order_relaxed) >= kBytesLimit) {
                 Error e = Refresh();
                 if (e != Error::kOk) return e;
             }

@@ -35,8 +35,7 @@ inline LeaderViewAction DecideLeaderViewAction(
     bool current_answering) {
     if (!current.has_value()) return LeaderViewAction::kConnect;
     if (target.leader_address == current->leader_address) {
-        return target.view_version == current->view_version &&
-                       current_answering
+        return target.view_version == current->view_version && current_answering
                    ? LeaderViewAction::kKeep
                    : LeaderViewAction::kConnect;
     }

@@ -392,8 +392,8 @@ std::vector<PeerSnapshotObjectStore::Peer> PeerSnapshotObjectStore::LivePeers(
             // leaves an unleased entry behind; anyone may remove it once it
             // is long dead.
             if (expired &&
-                now - updated >
-                    kExpireAfterStaleFactor * options_.peer_stale_after.count()) {
+                now - updated > kExpireAfterStaleFactor *
+                                    options_.peer_stale_after.count()) {
                 expired->push_back(kv.key);
             }
             if (now - updated > options_.peer_stale_after.count()) continue;
@@ -559,10 +559,9 @@ bool PeerSnapshotObjectStore::EnsureSnapshotLocal(
             std::string local_descriptor;
             std::error_code ec;
             if (fs::exists(base_ / descriptor->manifest_key, ec) &&
-                local_.DownloadString(
-                    ha::BuildBatchOpLogSnapshotDescriptorKey(snapshot_root_,
-                                                             id),
-                    local_descriptor) &&
+                local_.DownloadString(ha::BuildBatchOpLogSnapshotDescriptorKey(
+                                          snapshot_root_, id),
+                                      local_descriptor) &&
                 local_descriptor == pointer_bytes) {
                 return true;
             }
@@ -980,8 +979,8 @@ void PeerSnapshotObjectStore::MaybeReset(
         // failed). The next tick reads everything again and either finds
         // the cluster restorable (and stops the clock) or tries again; the
         // grace period already served is not served again.
-        LOG(WARNING) << "Peer snapshot store: reset of " << c
-                     << " not taken (" << toString(err)
+        LOG(WARNING) << "Peer snapshot store: reset of " << c << " not taken ("
+                     << toString(err)
                      << "); re-reading the cluster on the next tick";
         return;
     }

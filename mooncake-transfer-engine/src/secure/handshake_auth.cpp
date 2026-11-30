@@ -132,8 +132,8 @@ void WithdrawP2dEndpoint(const std::string &segment) {
     g_p2d_local.erase(segment);
 }
 
-bool LookupP2dEndpoint(const std::string &segment, std::string *host,
-                       int *port, std::string *boot) {
+bool LookupP2dEndpoint(const std::string &segment, std::string *host, int *port,
+                       std::string *boot) {
     std::lock_guard<std::mutex> lock(g_p2d_mu);
     auto it = g_p2d_peers.find(segment);
     if (it == g_p2d_peers.end()) return false;

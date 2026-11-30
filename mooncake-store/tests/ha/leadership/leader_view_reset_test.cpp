@@ -64,14 +64,13 @@ TEST(LeaderViewActionTest, OlderViewIsStaleOnlyWhileTheMasterAnswers) {
               DecideLeaderViewAction(MasterView{"b:1", 9}, {"a:1", 5}, true));
     // The backend was reset: the current master is gone, the view the
     // backend serves now is the leader, whatever its version.
-    EXPECT_EQ(LeaderViewAction::kConnect,
-              DecideLeaderViewAction(MasterView{"b:1", 900}, {"a:1", 2},
-                                     false));
+    EXPECT_EQ(
+        LeaderViewAction::kConnect,
+        DecideLeaderViewAction(MasterView{"b:1", 900}, {"a:1", 2}, false));
     // The same master re-elected on the new backend: record its view (else
     // the monitor waits on a version the backend no longer has).
     EXPECT_EQ(LeaderViewAction::kConnect,
-              DecideLeaderViewAction(MasterView{"a:1", 900}, {"a:1", 2},
-                                     true));
+              DecideLeaderViewAction(MasterView{"a:1", 900}, {"a:1", 2}, true));
 }
 
 // ------------------------------------------------------------ real etcd --
@@ -99,8 +98,9 @@ class EtcdResetTest : public ::testing::Test {
                   EtcdHelper::ConnectToEtcdStoreClient(endpoints_));
         ASSERT_TRUE(WaitFor([&] { return Put("probe", "1"); }, 20));
         setenv("MC_STORE_CLUSTER_ID", kCluster, 1);
-        view_key_ = ha::backends::etcd::EtcdLeaderCoordinator::
-            BuildMasterViewKey(kCluster);
+        view_key_ =
+            ha::backends::etcd::EtcdLeaderCoordinator::BuildMasterViewKey(
+                kCluster);
     }
 
     void TearDown() override {
@@ -234,8 +234,7 @@ TEST_F(EtcdResetTest, ClientWithSegmentsFollowsTheNewLeader) {
 TEST_F(EtcdResetTest, ClientWithoutSegmentsFollowsTheNewLeader) {
     std::shared_ptr<Client> client;
     ResetUnder([&] {
-        client =
-            MakeClient("127.0.0.1:" + std::to_string(getFreeTcpPort()));
+        client = MakeClient("127.0.0.1:" + std::to_string(getFreeTcpPort()));
         ASSERT_NE(nullptr, client);
         ASSERT_TRUE(client->IsExist("no-such-key").has_value());
     });
@@ -243,8 +242,8 @@ TEST_F(EtcdResetTest, ClientWithoutSegmentsFollowsTheNewLeader) {
     // asking the old master, find it gone, and switch. Its watch, resumed at
     // the old etcd's revision, sees nothing on the new one, so this takes up
     // to its 30 s re-sync.
-    EXPECT_TRUE(WaitFor(
-        [&] { return client->IsExist("no-such-key").has_value(); }, 90))
+    EXPECT_TRUE(
+        WaitFor([&] { return client->IsExist("no-such-key").has_value(); }, 90))
         << "client did not move to the new leader " << b_.master_address();
 }
 

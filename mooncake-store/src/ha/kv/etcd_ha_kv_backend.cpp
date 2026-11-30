@@ -44,9 +44,9 @@ ErrorCode EtcdHaKvBackend::PutWithTtl(std::string_view key,
                                       std::chrono::seconds ttl) {
     if (ttl.count() <= 0) return ErrorCode::INVALID_PARAMS;
     EtcdLeaseId lease_id = 0;
-    const ErrorCode err = EtcdHelper::PutWithTtl(
-        key.data(), key.size(), value.data(), value.size(), ttl.count(),
-        lease_id);
+    const ErrorCode err =
+        EtcdHelper::PutWithTtl(key.data(), key.size(), value.data(),
+                               value.size(), ttl.count(), lease_id);
     if (err != ErrorCode::OK) return err;
     int64_t previous = 0;
     {

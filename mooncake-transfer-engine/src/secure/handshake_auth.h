@@ -43,8 +43,8 @@ constexpr size_t kP2dBootSize = 16;
 void AdvertiseP2dEndpoint(const std::string &segment, const std::string &host,
                           int port, const std::string &boot);
 void WithdrawP2dEndpoint(const std::string &segment);
-bool LookupP2dEndpoint(const std::string &segment, std::string *host,
-                       int *port, std::string *boot = nullptr);
+bool LookupP2dEndpoint(const std::string &segment, std::string *host, int *port,
+                       std::string *boot = nullptr);
 
 // Called first thing in TransferMetadata's constructor. In secure mode it
 // installs the framing hook (once) and refuses any metadata mode but

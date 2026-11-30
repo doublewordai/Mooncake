@@ -118,8 +118,7 @@ const State *BuildFromEnvironment() {
         char *end = nullptr;
         long long n = std::strtoll(cap, &end, 10);
         if (end == cap || *end != '\0' ||
-            n < static_cast<long long>(kMinReplayCapacity) ||
-            n > (1ll << 30)) {
+            n < static_cast<long long>(kMinReplayCapacity) || n > (1ll << 30)) {
             st->error = "MC_CONTROL_AUTH_REPLAY_CAPACITY must be 1024..2^30";
             LOG(ERROR) << "control-auth: " << st->error;
             return st;
@@ -170,10 +169,9 @@ const State &GetState() {
 void ReplaceState(const State *st) {
     std::lock_guard<std::mutex> lock(g_state_mu);
     g_state.store(st, std::memory_order_release);
-    Replay().per_shard_capacity.store(
-        std::max<size_t>(1, (st ? st->replay_capacity
-                                : kDefaultReplayCapacity) /
-                                kReplayShards));
+    Replay().per_shard_capacity.store(std::max<size_t>(
+        1,
+        (st ? st->replay_capacity : kDefaultReplayCapacity) / kReplayShards));
     for (auto &shard : Replay().shards) {
         std::lock_guard<std::mutex> l(shard.mu);
         shard.expiry.clear();
@@ -243,8 +241,7 @@ Verdict Remember(const char *nonce, int64_t ts_ms, int64_t now_ms,
         return Verdict::kReplayed;
     }
     if (shard.expiry.size() >= Replay().per_shard_capacity.load()) {
-        if (Replay().overloaded_total.fetch_add(
-                1, std::memory_order_relaxed) %
+        if (Replay().overloaded_total.fetch_add(1, std::memory_order_relaxed) %
                 1000 ==
             0) {
             LOG(ERROR) << "control-auth: replay cache full ("
@@ -378,9 +375,8 @@ std::string DeriveKey(std::string_view secret, std::string_view label) {
     return std::string(reinterpret_cast<const char *>(k.data()), k.size());
 }
 
-void ConfigureForTesting(bool enabled, std::string secret,
-                         int64_t max_skew_ms, int64_t boot_ms,
-                         size_t replay_capacity) {
+void ConfigureForTesting(bool enabled, std::string secret, int64_t max_skew_ms,
+                         int64_t boot_ms, size_t replay_capacity) {
     auto *st = new State();
     st->enabled = enabled;
     st->max_skew_ms = max_skew_ms;

@@ -52,15 +52,13 @@ bool BindServerEnabled() {
 }
 
 std::string_view ServerIdOf(std::string_view attachment) {
-    return attachment.size() > ca::kTagSize
-               ? attachment.substr(ca::kTagSize)
-               : std::string_view();
+    return attachment.size() > ca::kTagSize ? attachment.substr(ca::kTagSize)
+                                            : std::string_view();
 }
 
 [[noreturn]] void Refuse(uint32_t func_id, const char *why) {
     LOG_EVERY_N(WARNING, 100)
-        << "Refused unauthenticated RPC (route key " << func_id << "): "
-        << why;
+        << "Refused unauthenticated RPC (route key " << func_id << "): " << why;
     throw coro_rpc::rpc_error{
         coro_rpc::err_code{static_cast<coro_rpc::errc>(kUnauthenticated)},
         std::string("unauthenticated: ") + why};
@@ -78,8 +76,7 @@ std::string RpcServerIdOfEndpoint(const asio::ip::address &address,
     return a.to_string() + ":" + std::to_string(port);
 }
 
-std::string RpcServerIdForTarget(std::string_view host,
-                                 std::string_view port) {
+std::string RpcServerIdForTarget(std::string_view host, std::string_view port) {
     if (!BindServerEnabled()) return "*";
     std::string h(host);
     if (h.size() > 2 && h.front() == '[' && h.back() == ']') {
@@ -160,24 +157,27 @@ std::string ControlAuthMetricsText() {
     if (!ca::Enabled()) return {};
     const auto st = ca::GetReplayCacheStats();
     std::string out;
-    out += "# HELP mooncake_control_auth_replay_cache_entries Control-auth "
-           "tags held by the replay cache\n"
-           "# TYPE mooncake_control_auth_replay_cache_entries gauge\n"
-           "mooncake_control_auth_replay_cache_entries " +
-           std::to_string(st.entries) + "\n";
-    out += "# HELP mooncake_control_auth_replay_cache_capacity Tags the replay "
-           "cache can hold (MC_CONTROL_AUTH_REPLAY_CAPACITY)\n"
-           "# TYPE mooncake_control_auth_replay_cache_capacity gauge\n"
-           "mooncake_control_auth_replay_cache_capacity " +
-           std::to_string(st.capacity) + "\n";
-    out += "# HELP mooncake_control_auth_refused_total Control-auth tags "
-           "refused by the replay cache\n"
-           "# TYPE mooncake_control_auth_refused_total counter\n"
-           "mooncake_control_auth_refused_total{reason=\"replayed\"} " +
-           std::to_string(st.replayed_total) +
-           "\n"
-           "mooncake_control_auth_refused_total{reason=\"cache_full\"} " +
-           std::to_string(st.overloaded_total) + "\n";
+    out +=
+        "# HELP mooncake_control_auth_replay_cache_entries Control-auth "
+        "tags held by the replay cache\n"
+        "# TYPE mooncake_control_auth_replay_cache_entries gauge\n"
+        "mooncake_control_auth_replay_cache_entries " +
+        std::to_string(st.entries) + "\n";
+    out +=
+        "# HELP mooncake_control_auth_replay_cache_capacity Tags the replay "
+        "cache can hold (MC_CONTROL_AUTH_REPLAY_CAPACITY)\n"
+        "# TYPE mooncake_control_auth_replay_cache_capacity gauge\n"
+        "mooncake_control_auth_replay_cache_capacity " +
+        std::to_string(st.capacity) + "\n";
+    out +=
+        "# HELP mooncake_control_auth_refused_total Control-auth tags "
+        "refused by the replay cache\n"
+        "# TYPE mooncake_control_auth_refused_total counter\n"
+        "mooncake_control_auth_refused_total{reason=\"replayed\"} " +
+        std::to_string(st.replayed_total) +
+        "\n"
+        "mooncake_control_auth_refused_total{reason=\"cache_full\"} " +
+        std::to_string(st.overloaded_total) + "\n";
     return out;
 }
 
@@ -198,8 +198,7 @@ std::string MakeRpcToken(uint32_t func_id, std::string_view args_digest,
 
 void PrecheckRpcTokenOrThrow(std::string_view attachment,
                              std::string_view local_id) {
-    const auto verdict =
-        ca::PrecheckTag(attachment.substr(0, ca::kTagSize));
+    const auto verdict = ca::PrecheckTag(attachment.substr(0, ca::kTagSize));
     if (verdict != ca::Verdict::kOk) Refuse(0, ca::VerdictName(verdict));
     const std::string_view id = ServerIdOf(attachment);
     if (id.empty() || id.size() > kMaxServerIdSize) {

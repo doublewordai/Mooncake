@@ -69,13 +69,13 @@ constexpr int64_t kDefaultMaxSkewMs = 30000;
 
 enum class Verdict {
     kOk,
-    kNotReady,   // secure mode is on but this process has no usable key
-    kMissing,    // no tag
-    kMalformed,  // wrong size or magic
-    kBadMac,     // wrong key, or the tag or the data it covers was altered
-    kStale,      // timestamp outside the skew window
-    kReplayed,   // this tag was already accepted
-    kOverloaded, // the replay cache is full; refused rather than forgotten
+    kNotReady,      // secure mode is on but this process has no usable key
+    kMissing,       // no tag
+    kMalformed,     // wrong size or magic
+    kBadMac,        // wrong key, or the tag or the data it covers was altered
+    kStale,         // timestamp outside the skew window
+    kReplayed,      // this tag was already accepted
+    kOverloaded,    // the replay cache is full; refused rather than forgotten
     kPredatesBoot,  // made before this process started (a replay across a
                     // restart, which an in-memory replay cache cannot see)
 };

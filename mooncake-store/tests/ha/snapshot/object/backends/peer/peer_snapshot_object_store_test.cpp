@@ -740,11 +740,12 @@ TEST_F(PeerSnapshotResetTest, RefusedWhileALeaderIsServing) {
 TEST_F(PeerSnapshotResetTest, UnreachableLeasedHolderPreventsReset) {
     LoseEveryHolder();
     const std::string id = std::to_string(5) + "-" + kOwner;
-    const std::string entry = PeerSnapshotRegistryPrefix(kCluster) + "127.0.0.1:1";
-    backend_.PutExpiring(
-        entry, R"({"address":"127.0.0.1:1","leased":true,"held":[")" + id +
-                   R"("],"updated_ms":0})",
-        std::chrono::seconds(60));
+    const std::string entry =
+        PeerSnapshotRegistryPrefix(kCluster) + "127.0.0.1:1";
+    backend_.PutExpiring(entry,
+                         R"({"address":"127.0.0.1:1","leased":true,"held":[")" +
+                             id + R"("],"updated_ms":0})",
+                         std::chrono::seconds(60));
     auto& b = Start(1, 2, kGrace);
     TickPastGrace(b);
     TickPastGrace(b);
@@ -761,11 +762,11 @@ TEST_F(PeerSnapshotResetTest, HolderThatAnswersNotFoundDoesNotCount) {
     LoseEveryHolder();
     const std::string id = std::to_string(5) + "-" + kOwner;
     Start(2);  // serves an empty directory; never ticks, so never announces
-    backend_.PutExpiring(
-        PeerSnapshotRegistryPrefix(kCluster) + Address(2),
-        R"({"address":")" + Address(2) + R"(","leased":true,"held":[")" + id +
-            R"("],"updated_ms":0})",
-        std::chrono::seconds(60));
+    backend_.PutExpiring(PeerSnapshotRegistryPrefix(kCluster) + Address(2),
+                         R"({"address":")" + Address(2) +
+                             R"(","leased":true,"held":[")" + id +
+                             R"("],"updated_ms":0})",
+                         std::chrono::seconds(60));
     auto& b = Start(1, 2, kGrace);
     TickPastGrace(b);
     EXPECT_EQ("1", Epoch());

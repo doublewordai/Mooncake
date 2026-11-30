@@ -142,11 +142,9 @@ namespace {
 // listening port, so no request could name its server (RpcServerId). Fail
 // at start rather than refuse every call.
 void RefuseRdmaRpc() {
-    static const bool rdma = [] {
-        const char *v = std::getenv("MC_RPC_PROTOCOL");
-        return v && std::string_view(v) == "rdma";
-    }();
-    if (rdma) {
+    // Read on every call (cheap beside the HMAC), as the RPC clients read it.
+    const char *v = std::getenv("MC_RPC_PROTOCOL");
+    if (v && std::string_view(v) == "rdma") {
         LOG(FATAL) << "Secure mode (MC_SECURE_MODE) does not support "
                       "MC_RPC_PROTOCOL=rdma: store RPCs are authenticated "
                       "over TCP only; unset MC_RPC_PROTOCOL";

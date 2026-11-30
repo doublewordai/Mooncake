@@ -553,8 +553,19 @@ bool PeerSnapshotObjectStore::EnsureSnapshotLocal(
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (verified_.contains(id)) {
+            // Verified once; still the snapshot this pointer names? (An id
+            // can recur, e.g. after the HA etcd was replaced.) The local
+            // descriptor is the pointer's bytes, so comparing them is cheap.
+            std::string local_descriptor;
             std::error_code ec;
-            if (fs::exists(base_ / descriptor->manifest_key, ec)) return true;
+            if (fs::exists(base_ / descriptor->manifest_key, ec) &&
+                local_.DownloadString(
+                    ha::BuildBatchOpLogSnapshotDescriptorKey(snapshot_root_,
+                                                             id),
+                    local_descriptor) &&
+                local_descriptor == pointer_bytes) {
+                return true;
+            }
             verified_.erase(id);
         }
     }
@@ -705,14 +716,54 @@ void PeerSnapshotObjectStore::Tick() {
             [value](auto& metrics) { metrics.reset_epoch = value; });
     }
 
+    // The pointers, then whether the cluster has any durable state at all.
     std::optional<std::string> raw[2];
+    bool read_all = true;
     int i = 0;
     for (const auto& key :
          {ha::BuildBatchOpLogSnapshotLatestKey(options_.cluster_id),
           ha::BuildBatchOpLogSnapshotFallbackKey(options_.cluster_id)}) {
         std::string pointer;
         const int slot = i++;
-        if (backend_.Get(key, pointer) == ErrorCode::OK) raw[slot] = pointer;
+        const ErrorCode err = backend_.Get(key, pointer);
+        if (err == ErrorCode::OK) {
+            raw[slot] = pointer;
+        } else if (err != ErrorCode::ETCD_KEY_NOT_EXIST) {
+            read_all = false;
+        }
+    }
+    bool cluster_state = raw[0].has_value() || raw[1].has_value();
+    for (const auto& key :
+         {ha::BuildBatchOpLogSnapshotCompactionFloorKey(options_.cluster_id),
+          BuildDurablePrefixKey(options_.cluster_id)}) {
+        if (cluster_state) break;
+        std::string value;
+        const ErrorCode err = backend_.Get(key, value);
+        if (err == ErrorCode::OK) {
+            cluster_state = true;
+        } else if (err != ErrorCode::ETCD_KEY_NOT_EXIST) {
+            read_all = false;
+        }
+    }
+    if (read_all) {
+        // No pointer, no floor and no OpLog prefix: the HA etcd was replaced
+        // by an empty one (or the cluster is new). Snapshots kept from before
+        // describe a cluster that no longer exists, and their ids (batch and
+        // lease) can recur in the new one, where a verified id would be
+        // trusted without its checksum. Drop them when the state disappears
+        // (or is already gone when this master starts), never when it was
+        // absent last time too, so a first snapshot being written on a new
+        // cluster is not swept away.
+        if (!cluster_state && seen_cluster_state_.value_or(true) &&
+            HasLocalSnapshots()) {
+            LOG(WARNING) << "Peer snapshot store: cluster "
+                         << options_.cluster_id
+                         << " has no snapshot pointers, compaction floor or "
+                            "OpLog in etcd; dropping local snapshots from "
+                            "before";
+            WipeLocalSnapshots();
+        }
+        seen_cluster_state_ = cluster_state;
     }
 
     std::optional<uint64_t> keep_from;
@@ -740,6 +791,12 @@ void PeerSnapshotObjectStore::Tick() {
         }
     }
     MaybeReset(raw[0], raw[1]);
+}
+
+bool PeerSnapshotObjectStore::HasLocalSnapshots() {
+    std::vector<std::string> objects;
+    return local_.ListObjectsWithPrefix(namespace_prefix_, objects) &&
+           !objects.empty();
 }
 
 void PeerSnapshotObjectStore::WipeLocalSnapshots() {

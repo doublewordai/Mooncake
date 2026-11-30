@@ -48,7 +48,8 @@
 // order, so that a standby restoring at any point in between either fails or
 // restores an empty index, never a partial one. Any master finishes a reset
 // it finds marked but unfinished. Masters drop their local snapshots when the
-// epoch changes.
+// epoch changes, and when the cluster's pointers, floor and OpLog prefix all
+// disappear from etcd (an etcd replaced by an empty one).
 
 #include <atomic>
 #include <chrono>
@@ -215,6 +216,7 @@ class PeerSnapshotObjectStore final : public SnapshotObjectStore {
     };
     PeerAnswer AskPeer(const std::string& address, const std::string& key);
     void WipeLocalSnapshots();
+    bool HasLocalSnapshots();
 
     PeerSnapshotStoreOptions options_;
     HaKvBackend& backend_;
@@ -233,6 +235,9 @@ class PeerSnapshotObjectStore final : public SnapshotObjectStore {
     std::atomic<uint64_t> fetch_seq_{0};
     std::optional<std::chrono::steady_clock::time_point> unrestorable_since_;
     std::optional<std::string> seen_epoch_;
+    // Whether the last tick found any snapshot pointer, floor or OpLog
+    // prefix in etcd (unset before the first tick that could tell).
+    std::optional<bool> seen_cluster_state_;
 
     std::mutex loop_mutex_;
     std::condition_variable loop_cv_;

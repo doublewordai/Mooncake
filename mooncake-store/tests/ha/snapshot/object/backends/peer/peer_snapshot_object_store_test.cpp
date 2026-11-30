@@ -520,6 +520,82 @@ TEST_F(PeerSnapshotStoreTest, ExpiredLeaseStopsCountingForPruning) {
     EXPECT_TRUE(a.RetainedForPruning(artifacts));
 }
 
+// The HA etcd is replaced by an empty one: the local snapshots describe a
+// cluster that is gone (their ids can recur in the new one) and go too.
+TEST_F(PeerSnapshotStoreTest, LocalSnapshotsAreDroppedWhenEtcdIsWiped) {
+    AppendBatches(1, 6);
+    auto& a = Start(0);
+    const auto id = Publish(a, 5, 10);
+    a.Tick();
+    ASSERT_TRUE(a.HeldSnapshots().contains(id));
+    backend_.DeleteRange("\x01", "\x7f");  // everything
+    a.Tick();
+    EXPECT_TRUE(a.HeldSnapshots().empty());
+    std::vector<std::string> objects;
+    ASSERT_TRUE(a.ListObjectsWithPrefix(root_ + "/batch-oplog/", objects));
+    EXPECT_TRUE(objects.empty());
+    std::string entry;
+    ASSERT_EQ(ErrorCode::OK,
+              backend_.Get(PeerSnapshotRegistryPrefix(kCluster) + a.address(),
+                           entry));
+    EXPECT_NE(std::string::npos, entry.find("\"held\":[]")) << entry;
+
+    // A master that starts with snapshots on disk and finds etcd empty drops
+    // them at once.
+    Stop(0);
+    auto& again = Start(0);
+    Publish(again, 5, 10);
+    backend_.DeleteRange("\x01", "\x7f");
+    again.Tick();
+    objects.clear();
+    ASSERT_TRUE(again.ListObjectsWithPrefix(root_ + "/batch-oplog/", objects));
+    EXPECT_TRUE(objects.empty());
+}
+
+// On a new cluster (nothing in etcd yet) a snapshot being written before its
+// pointer is published must survive the background tick.
+TEST_F(PeerSnapshotStoreTest, FirstSnapshotOfANewClusterIsKept) {
+    auto& a = Start(0);
+    a.Tick();  // nothing in etcd, nothing local
+    const std::string key =
+        ha::BuildBatchOpLogSnapshotSegmentsKey(root_, "0-" + kOwner);
+    ASSERT_TRUE(a.UploadBuffer(key, {1, 2, 3}));
+    a.Tick();
+    std::vector<uint8_t> back;
+    EXPECT_TRUE(a.DownloadBuffer(key, back));
+}
+
+// A verified id whose pointer now names other bytes (the id recurred) is
+// verified again, not trusted from the cache.
+TEST_F(PeerSnapshotStoreTest, RecurringSnapshotIdIsVerifiedAgain) {
+    AppendBatches(1, 6);
+    auto& a = Start(0);
+    const auto id = Publish(a, 5, 10);
+    a.Tick();
+    ASSERT_TRUE(a.HeldSnapshots().contains(id));
+    // Same id, other contents, published under a pointer a has not seen;
+    // a's local copy is the old one.
+    auto& b = Start(1);
+    const std::string latest_key =
+        ha::BuildBatchOpLogSnapshotLatestKey(kCluster);
+    std::string old_pointer;
+    ASSERT_EQ(ErrorCode::OK, backend_.Get(latest_key, old_pointer));
+    const auto id2 = Publish(b, 5, 11);
+    ASSERT_EQ(id, id2);
+    std::string new_pointer;
+    ASSERT_EQ(ErrorCode::OK, backend_.Get(latest_key, new_pointer));
+    ASSERT_NE(old_pointer, new_pointer);
+    const std::string fallback_key =
+        ha::BuildBatchOpLogSnapshotFallbackKey(kCluster);
+    backend_.DeleteRange(fallback_key, fallback_key + '\0');
+    b.Tick();  // b announces it
+    a.Tick();  // must not keep trusting its old copy for this pointer
+    std::string descriptor;
+    ASSERT_TRUE(a.DownloadString(
+        ha::BuildBatchOpLogSnapshotDescriptorKey(root_, id), descriptor));
+    EXPECT_EQ(new_pointer, descriptor);
+}
+
 TEST_F(PeerSnapshotStoreTest, ServesOnlyTheSnapshotNamespace) {
     auto& a = Start(0);
     Publish(a, 5, 1);

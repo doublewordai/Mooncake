@@ -402,6 +402,10 @@ std::string MasterAdminServer::BuildMetricsText() const {
     std::string metrics = AppendMetricSections(
         MasterMetricManager::instance().serialize_metrics(),
         HAMetricManager::instance().serialize_metrics());
+#ifdef MOONCAKE_WITH_SECURE_KV
+    metrics = AppendMetricSections(std::move(metrics),
+                                   secure::ControlAuthMetricsText());
+#endif
     auto tenant_metrics = BuildTenantQuotaMetricsText();
     if (tenant_metrics.empty()) {
         return metrics;

@@ -18,6 +18,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <optional>
 #include <string>
 #include <thread>
 
@@ -26,6 +27,7 @@
 #include "http_metadata_server.h"
 #include "master_admin_service.h"
 #include "master_client.h"
+#include "real_client.h"
 #include "rpc_auth.h"
 #include "rpc_registrar.h"
 #include "rpc_service.h"
@@ -111,10 +113,18 @@ class RpcAuthTest : public ::testing::Test {
         return r ? 0 : static_cast<uint16_t>(r.error().code.ec);
     }
 
-    // A tag for Put(key), as the client seam makes it.
-    static std::string PutToken(const std::string &key = "k") {
+    // The id the test server answers to.
+    std::string ServerId() const {
+        return "127.0.0.1:" + std::to_string(port_);
+    }
+
+    // A tag for Put(key), as the client seam makes it (for this test's
+    // server unless another id is given).
+    std::string PutToken(const std::string &key = "k",
+                         std::optional<std::string> server_id = {}) const {
         return secure::MakeRpcToken(coro_rpc::func_id<&Store::Put>(),
-                                    secure::RpcArgsDigest<&Store::Put>(key));
+                                    secure::RpcArgsDigest<&Store::Put>(key),
+                                    server_id.value_or(ServerId()));
     }
 
     // A request through the client seam, as the Store's clients send them.
@@ -188,13 +198,80 @@ TEST_F(RpcAuthTest, StaleTokenIsRefused) {
     auto server = Serve(store, nullptr);
     coro_rpc::coro_rpc_client client;
     ASSERT_NO_FATAL_FAILURE(Connect(client));
-    const std::string bound =
-        secure::RpcBound(coro_rpc::func_id<&Store::Put>(),
-                         secure::RpcArgsDigest<&Store::Put>(std::string("k")));
-    const std::string token = ca::MakeTagAtForTesting(
-        ca::Domain::kRpcRequest, bound, NowMs() - 6000);
+    const std::string bound = secure::RpcBound(
+        coro_rpc::func_id<&Store::Put>(),
+        secure::RpcArgsDigest<&Store::Put>(std::string("k")), ServerId());
+    const std::string token =
+        ca::MakeTagAtForTesting(ca::Domain::kRpcRequest, bound,
+                                NowMs() - 6000) +
+        ServerId();
     EXPECT_EQ(PutWith(client, token), secure::kUnauthenticated);
     EXPECT_EQ(store.puts.load(), 0);
+}
+
+// A request captured on its way to one master (or seat) and replayed to
+// another that shares the key is refused: the tag names its server.
+TEST_F(RpcAuthTest, TagForAnotherServerIsRefused) {
+    Store store;
+    auto server = Serve(store, nullptr);
+    coro_rpc::coro_rpc_client client;
+    ASSERT_NO_FATAL_FAILURE(Connect(client));
+    const std::string other_port = std::to_string(port_ == 1 ? 2 : port_ - 1);
+    for (const std::string id :
+         {"127.0.0.1:" + other_port, "10.0.0.1:" + std::to_string(port_),
+          "*:" + other_port}) {
+        SCOPED_TRACE(id);
+        EXPECT_EQ(PutWith(client, PutToken("k", id)),
+                  secure::kUnauthenticated);
+    }
+    EXPECT_EQ(store.puts.load(), 0);
+    // A token whose appended id was swapped after tagging is refused too.
+    std::string swapped = PutToken("k", "127.0.0.1:" + other_port);
+    swapped.resize(ca::kTagSize);
+    swapped += ServerId();
+    EXPECT_EQ(PutWith(client, swapped), secure::kUnauthenticated);
+    // A client that dialed a name binds to the port; one with binding off
+    // binds to any server.
+    EXPECT_EQ(PutWith(client, PutToken("k", "*:" + std::to_string(port_))), 0);
+    EXPECT_EQ(PutWith(client, PutToken("k", "*")), 0);
+    EXPECT_EQ(store.puts.load(), 2);
+}
+
+// The replay cache is in memory: a tag captured before the server's process
+// started (its replay cache empty) is refused even inside the skew window.
+TEST_F(RpcAuthTest, TagMadeBeforeTheServerStartedIsRefused) {
+    ca::ConfigureForTesting(true, kSecretA, /*max_skew_ms=*/30000,
+                            /*boot_ms=*/NowMs());
+    Store store;
+    auto server = Serve(store, nullptr);
+    coro_rpc::coro_rpc_client client;
+    ASSERT_NO_FATAL_FAILURE(Connect(client));
+    const std::string bound = secure::RpcBound(
+        coro_rpc::func_id<&Store::Put>(),
+        secure::RpcArgsDigest<&Store::Put>(std::string("k")), ServerId());
+    const std::string before =
+        ca::MakeTagAtForTesting(ca::Domain::kRpcRequest, bound,
+                                NowMs() - 1000) +
+        ServerId();
+    EXPECT_EQ(PutWith(client, before), secure::kUnauthenticated);
+    EXPECT_EQ(PutWith(client, PutToken()), 0);
+    EXPECT_EQ(store.puts.load(), 1);
+}
+
+TEST(RpcServerIdTest, ClientsNameTheServerTheyDialed) {
+    EXPECT_EQ("127.0.0.1:50051",
+              secure::RpcServerIdForTarget("127.0.0.1", "50051"));
+    EXPECT_EQ("10.0.0.1:7", secure::RpcServerIdForTarget("::ffff:10.0.0.1", "7"));
+    EXPECT_EQ("[::1]:5", secure::RpcServerIdForTarget("[::1]", "5"));
+    EXPECT_EQ("[::1]:5", secure::RpcServerIdForTarget("::1", "5"));
+    EXPECT_EQ("*:5", secure::RpcServerIdForTarget("localhost", "5"));
+    EXPECT_EQ("*", secure::RpcServerIdForTarget("10.0.0.1", "x"));
+    EXPECT_TRUE(secure::RpcServerIdMatches("10.0.0.1:7", "10.0.0.1:7"));
+    EXPECT_TRUE(secure::RpcServerIdMatches("*:7", "10.0.0.1:7"));
+    EXPECT_TRUE(secure::RpcServerIdMatches("*", "10.0.0.1:7"));
+    EXPECT_FALSE(secure::RpcServerIdMatches("*:70", "10.0.0.1:7"));
+    EXPECT_FALSE(secure::RpcServerIdMatches("10.0.0.2:7", "10.0.0.1:7"));
+    EXPECT_FALSE(secure::RpcServerIdMatches("", "10.0.0.1:7"));
 }
 
 TEST_F(RpcAuthTest, TokenForAnotherFunctionIsRefused) {
@@ -203,7 +280,8 @@ TEST_F(RpcAuthTest, TokenForAnotherFunctionIsRefused) {
     coro_rpc::coro_rpc_client client;
     ASSERT_NO_FATAL_FAILURE(Connect(client));
     const std::string token = secure::MakeRpcToken(
-        coro_rpc::func_id<&Store::Other>(), secure::RpcArgsDigest<&Store::Other>());
+        coro_rpc::func_id<&Store::Other>(), secure::RpcArgsDigest<&Store::Other>(),
+        ServerId());
     EXPECT_EQ(PutWith(client, token), secure::kUnauthenticated);
     EXPECT_EQ(store.puts.load(), 0);
 }
@@ -337,12 +415,28 @@ TEST_F(RpcAuthTest, MasterAdminServerIsLoopbackOnly) {
     coro_http::coro_http_client metrics;
     auto m = metrics.get(base + "/metrics");
     EXPECT_EQ(m.status, 200);
+    // Control-auth's replay cache is on the master's /metrics.
+    EXPECT_NE(std::string(m.resp_body).find(
+                  "mooncake_control_auth_replay_cache_capacity"),
+              std::string::npos);
     coro_http::coro_http_client query;
     auto q = query.get(base + "/query_key?key=absent");
     EXPECT_NE(q.status, 0);  // an HTTP answer from the handler
     EXPECT_NE(std::string(q.resp_body).find("success"), std::string::npos)
         << q.resp_body;
     admin.Stop();
+}
+
+// The store client's HTTP server (health, metrics) has no authentication
+// either: loopback-only in secure mode, MC_SECURE_ADMIN_BIND to choose.
+TEST_F(RpcAuthTest, ClientHttpServerIsLoopbackOnly) {
+    unsetenv("MC_SECURE_ADMIN_BIND");
+    EXPECT_EQ(ClientHttpBindHost(), "127.0.0.1");
+    setenv("MC_SECURE_ADMIN_BIND", "10.1.2.3", 1);
+    EXPECT_EQ(ClientHttpBindHost(), "10.1.2.3");
+    unsetenv("MC_SECURE_ADMIN_BIND");
+    ca::ConfigureForTesting(false, "");
+    EXPECT_EQ(ClientHttpBindHost(), "0.0.0.0");
 }
 
 // The master as deployed: RegisterRpcService with a worker pool, and

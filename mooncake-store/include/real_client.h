@@ -35,6 +35,11 @@
 
 namespace mooncake {
 
+// The address the store client's HTTP server (health, metrics) binds to:
+// 0.0.0.0, or in secure mode, where it would be unauthenticated, 127.0.0.1
+// (MC_SECURE_ADMIN_BIND to choose).
+std::string ClientHttpBindHost();
+
 class RealClient;
 class NvlinkHostNumaAllocation;
 struct EgmStorePoolConfig;

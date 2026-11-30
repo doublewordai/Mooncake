@@ -16,14 +16,90 @@ namespace ca = control_auth;
 
 }  // namespace
 
-std::string RpcBound(uint32_t func_id, std::string_view args_digest) {
+// A server id is at most "[" + 45-char IPv6 + "]:" + 5-digit port.
+constexpr size_t kMaxServerIdSize = 64;
+
+std::string RpcBound(uint32_t func_id, std::string_view args_digest,
+                     std::string_view server_id) {
     std::string b(4, '\0');
     for (int i = 3; i >= 0; --i) {
         b[i] = static_cast<char>(func_id & 0xff);
         func_id >>= 8;
     }
     b.append(args_digest);
+    b.push_back(static_cast<char>(server_id.size()));
+    b.append(server_id);
     return b;
+}
+
+namespace {
+
+bool BindServerEnabled() {
+    static const bool enabled = [] {
+        const char *v = std::getenv("MC_SECURE_RPC_BIND_SERVER");
+        if (!v || !*v) return true;
+        const std::string s(v);
+        if (s == "0" || s == "false" || s == "off" || s == "no") {
+            LOG(WARNING) << "MC_SECURE_RPC_BIND_SERVER=" << s
+                         << ": RPC tags are not bound to the server they are "
+                            "for and can be replayed to another server "
+                            "sharing the key within the skew window";
+            return false;
+        }
+        return true;
+    }();
+    return enabled;
+}
+
+std::string_view ServerIdOf(std::string_view attachment) {
+    return attachment.size() > ca::kTagSize
+               ? attachment.substr(ca::kTagSize)
+               : std::string_view();
+}
+
+[[noreturn]] void Refuse(uint32_t func_id, const char *why) {
+    LOG_EVERY_N(WARNING, 100)
+        << "Refused unauthenticated RPC (route key " << func_id << "): "
+        << why;
+    throw coro_rpc::rpc_error{
+        coro_rpc::err_code{static_cast<coro_rpc::errc>(kUnauthenticated)},
+        std::string("unauthenticated: ") + why};
+}
+
+}  // namespace
+
+std::string RpcServerIdOfEndpoint(const asio::ip::address &address,
+                                  uint32_t port) {
+    asio::ip::address a = address;
+    if (a.is_v6() && a.to_v6().is_v4_mapped()) {
+        a = asio::ip::make_address_v4(asio::ip::v4_mapped, a.to_v6());
+    }
+    if (a.is_v6()) return "[" + a.to_string() + "]:" + std::to_string(port);
+    return a.to_string() + ":" + std::to_string(port);
+}
+
+std::string RpcServerIdForTarget(std::string_view host,
+                                 std::string_view port) {
+    if (!BindServerEnabled()) return "*";
+    std::string h(host);
+    if (h.size() > 2 && h.front() == '[' && h.back() == ']') {
+        h = h.substr(1, h.size() - 2);
+    }
+    char *end = nullptr;
+    const std::string p(port);
+    const unsigned long n = std::strtoul(p.c_str(), &end, 10);
+    if (p.empty() || *end != '\0' || n == 0 || n > 65535) return "*";
+    asio::error_code ec;
+    const auto address = asio::ip::make_address(h, ec);
+    if (ec) return "*:" + std::to_string(n);
+    return RpcServerIdOfEndpoint(address, static_cast<uint32_t>(n));
+}
+
+bool RpcServerIdMatches(std::string_view id, std::string_view local_id) {
+    if (id == "*" || id == local_id) return true;
+    const size_t colon = local_id.rfind(':');
+    return colon != std::string_view::npos && id.size() > 2 &&
+           id.substr(0, 2) == "*:" && id.substr(1) == local_id.substr(colon);
 }
 
 Sha256::Sha256() : ctx_(EVP_MD_CTX_new()) {
@@ -67,40 +143,86 @@ bool RefuseUnauthenticatedListener(const char *what) {
     return true;
 }
 
-std::string AdminBindHost(const std::string &requested) {
+std::string AdminBindHost(const std::string &requested, const char *what) {
     if (!ca::Enabled()) return requested;
     std::string host = "127.0.0.1";
     if (const char *v = std::getenv("MC_SECURE_ADMIN_BIND"); v && *v)
         host = v;
     if (host != requested)
-        LOG(WARNING) << "Secure mode: the admin/metrics HTTP server binds to "
-                     << host << ", not " << requested
+        LOG(WARNING) << "Secure mode: the " << what << " binds to " << host
+                     << ", not " << requested
                      << " (it is unauthenticated; set MC_SECURE_ADMIN_BIND to "
                         "choose)";
     return host;
 }
 
-std::string MakeRpcToken(uint32_t func_id, std::string_view args_digest) {
-    std::string tag =
-        ca::MakeTag(ca::Domain::kRpcRequest, RpcBound(func_id, args_digest));
+std::string ControlAuthMetricsText() {
+    if (!ca::Enabled()) return {};
+    const auto st = ca::GetReplayCacheStats();
+    std::string out;
+    out += "# HELP mooncake_control_auth_replay_cache_entries Control-auth "
+           "tags held by the replay cache\n"
+           "# TYPE mooncake_control_auth_replay_cache_entries gauge\n"
+           "mooncake_control_auth_replay_cache_entries " +
+           std::to_string(st.entries) + "\n";
+    out += "# HELP mooncake_control_auth_replay_cache_capacity Tags the replay "
+           "cache can hold (MC_CONTROL_AUTH_REPLAY_CAPACITY)\n"
+           "# TYPE mooncake_control_auth_replay_cache_capacity gauge\n"
+           "mooncake_control_auth_replay_cache_capacity " +
+           std::to_string(st.capacity) + "\n";
+    out += "# HELP mooncake_control_auth_refused_total Control-auth tags "
+           "refused by the replay cache\n"
+           "# TYPE mooncake_control_auth_refused_total counter\n"
+           "mooncake_control_auth_refused_total{reason=\"replayed\"} " +
+           std::to_string(st.replayed_total) +
+           "\n"
+           "mooncake_control_auth_refused_total{reason=\"cache_full\"} " +
+           std::to_string(st.overloaded_total) + "\n";
+    return out;
+}
+
+std::string MakeRpcToken(uint32_t func_id, std::string_view args_digest,
+                         std::string_view server_id) {
+    if (server_id.size() > kMaxServerIdSize) server_id = "*";
+    std::string tag = ca::MakeTag(ca::Domain::kRpcRequest,
+                                  RpcBound(func_id, args_digest, server_id));
     if (tag.empty()) {
         LOG_EVERY_N(ERROR, 1000)
             << "Secure mode has no usable key (" << ca::ConfigError()
             << "); RPC requests go untagged and will be refused";
+        return tag;
     }
+    tag.append(server_id);
     return tag;
 }
 
+void PrecheckRpcTokenOrThrow(std::string_view attachment,
+                             std::string_view local_id) {
+    const auto verdict =
+        ca::PrecheckTag(attachment.substr(0, ca::kTagSize));
+    if (verdict != ca::Verdict::kOk) Refuse(0, ca::VerdictName(verdict));
+    const std::string_view id = ServerIdOf(attachment);
+    if (id.empty() || id.size() > kMaxServerIdSize) {
+        Refuse(0, "tag names no server");
+    }
+    if (!RpcServerIdMatches(id, local_id)) {
+        Refuse(0, "tag made for another server");
+    }
+}
+
 void CheckRpcTokenOrThrow(std::string_view attachment, uint32_t func_id,
-                          std::string_view args_digest) {
-    auto verdict = ca::VerifyTag(ca::Domain::kRpcRequest, attachment,
-                                 RpcBound(func_id, args_digest));
+                          std::string_view args_digest,
+                          std::string_view local_id) {
+    const std::string_view id = ServerIdOf(attachment);
+    if (id.empty() || id.size() > kMaxServerIdSize ||
+        !RpcServerIdMatches(id, local_id)) {
+        Refuse(func_id, "tag made for another server");
+    }
+    auto verdict = ca::VerifyTag(ca::Domain::kRpcRequest,
+                                 attachment.substr(0, ca::kTagSize),
+                                 RpcBound(func_id, args_digest, id));
     if (verdict == ca::Verdict::kOk) return;
-    LOG_EVERY_N(WARNING, 100) << "Refused unauthenticated RPC (route key "
-                              << func_id << "): " << ca::VerdictName(verdict);
-    throw coro_rpc::rpc_error{
-        coro_rpc::err_code{static_cast<coro_rpc::errc>(kUnauthenticated)},
-        std::string("unauthenticated: ") + ca::VerdictName(verdict)};
+    Refuse(func_id, ca::VerdictName(verdict));
 }
 
 namespace detail {

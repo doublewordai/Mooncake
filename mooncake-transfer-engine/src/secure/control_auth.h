@@ -19,8 +19,18 @@
 // uses, so the two halves never share a key. Tags are made under the current
 // key and accepted under the current or any previous key.
 //
+// A tag is also refused if it was made before the receiving process started:
+// the replay cache lives in memory, so without that a tag captured shortly
+// before a restart could be replayed to the restarted process within the
+// skew window. (What else a tag binds, such as the server it was made for,
+// is up to the channel; see rpc_auth.h and secure_push.cpp.)
+//
 //   MC_CONTROL_AUTH_MAX_SKEW_MS  how far a tag's timestamp may differ from the
 //                             receiver's clock (default 30000).
+//   MC_CONTROL_AUTH_REPLAY_CAPACITY  tags the replay cache holds (default
+//                             2097152, at least 1024). A full cache refuses
+//                             new tags (kOverloaded) until old ones leave the
+//                             skew window; ReplayCacheStats() counts both.
 
 #pragma once
 
@@ -66,6 +76,8 @@ enum class Verdict {
     kStale,      // timestamp outside the skew window
     kReplayed,   // this tag was already accepted
     kOverloaded, // the replay cache is full; refused rather than forgotten
+    kPredatesBoot,  // made before this process started (a replay across a
+                    // restart, which an in-memory replay cache cannot see)
 };
 
 const char *VerdictName(Verdict v);
@@ -86,6 +98,22 @@ std::string MakeTag(Domain domain, std::string_view bound);
 // forged tags cannot fill it.
 Verdict VerifyTag(Domain domain, std::string_view tag, std::string_view bound);
 
+// The checks VerifyTag makes before the MAC (key ready, size, magic,
+// timestamp window, not older than this process), so a receiver can refuse a
+// hopeless tag before it hashes what the tag covers. kOk means only "worth
+// verifying".
+Verdict PrecheckTag(std::string_view tag);
+
+// The replay cache, for metrics: tags held now, its capacity, and tags
+// refused so far as replayed or for want of room.
+struct ReplayCacheStats {
+    uint64_t entries = 0;
+    uint64_t capacity = 0;
+    uint64_t replayed_total = 0;
+    uint64_t overloaded_total = 0;
+};
+ReplayCacheStats GetReplayCacheStats();
+
 // ---- HMAC -----------------------------------------------------------------
 
 // HMAC-SHA256 over the concatenation of `parts`.
@@ -99,8 +127,11 @@ std::string DeriveKey(std::string_view secret, std::string_view label);
 // Replace the environment-derived state with one keyed by `secret` (at least
 // kMinSecretBytes). An empty secret with enabled=true gives the fail-closed
 // state.
+// `boot_ms`: tags made before it are refused (kPredatesBoot); 0 refuses
+// none. `replay_capacity`: 0 keeps the default.
 void ConfigureForTesting(bool enabled, std::string secret,
-                         int64_t max_skew_ms = kDefaultMaxSkewMs);
+                         int64_t max_skew_ms = kDefaultMaxSkewMs,
+                         int64_t boot_ms = 0, size_t replay_capacity = 0);
 // Forget any configuration so the next call re-reads the environment.
 void ResetForTesting();
 // A tag with a chosen timestamp, for stale-timestamp tests.

@@ -29,6 +29,13 @@ constexpr std::string_view kKeyLabel = "mooncake control-auth v1";
 constexpr std::string_view kMacLabel = "mooncake control-auth tag v1";
 constexpr size_t kReplayShards = 16;
 constexpr size_t kDefaultReplayCapacity = 1u << 21;  // tags per skew window
+constexpr size_t kMinReplayCapacity = 1024;
+
+int64_t NowMs();
+
+// When this module was loaded: the process's start, for control-auth's
+// purposes (no server of this process listens before it).
+const int64_t g_process_start_ms = NowMs();
 
 struct State {
     bool enabled = false;
@@ -39,6 +46,9 @@ struct State {
     // rotation does not cut the control plane.
     std::vector<std::string> previous_keys;
     int64_t max_skew_ms = kDefaultMaxSkewMs;
+    // Tags made before this are refused (kPredatesBoot).
+    int64_t boot_ms = 0;
+    size_t replay_capacity = kDefaultReplayCapacity;
 };
 
 struct NonceKey {
@@ -59,7 +69,10 @@ struct ReplayShard {
 
 struct ReplayCache {
     ReplayShard shards[kReplayShards];
-    size_t per_shard_capacity = kDefaultReplayCapacity / kReplayShards;
+    std::atomic<size_t> per_shard_capacity{kDefaultReplayCapacity /
+                                           kReplayShards};
+    std::atomic<uint64_t> replayed_total{0};
+    std::atomic<uint64_t> overloaded_total{0};
 };
 
 std::mutex g_state_mu;
@@ -79,6 +92,7 @@ int64_t NowMs() {
 
 const State *BuildFromEnvironment() {
     auto *st = new State();
+    st->boot_ms = g_process_start_ms;
     // One switch and one key source for both halves of secure mode; see
     // secure_env.h.
     const secure_env::Switch sw = secure_env::ReadSwitch();
@@ -100,6 +114,18 @@ const State *BuildFromEnvironment() {
         }
         st->max_skew_ms = ms;
     }
+    if (const char *cap = std::getenv("MC_CONTROL_AUTH_REPLAY_CAPACITY")) {
+        char *end = nullptr;
+        long long n = std::strtoll(cap, &end, 10);
+        if (end == cap || *end != '\0' ||
+            n < static_cast<long long>(kMinReplayCapacity) ||
+            n > (1ll << 30)) {
+            st->error = "MC_CONTROL_AUTH_REPLAY_CAPACITY must be 1024..2^30";
+            LOG(ERROR) << "control-auth: " << st->error;
+            return st;
+        }
+        st->replay_capacity = static_cast<size_t>(n);
+    }
     std::vector<secure_env::Key> keys;
     std::string err;
     if (secure_env::LoadKeys(secure_env::ReadKeySources(), &keys, &err) !=
@@ -120,7 +146,8 @@ const State *BuildFromEnvironment() {
     }
     st->ready = true;
     LOG(INFO) << "control-auth: secure mode on, max skew " << st->max_skew_ms
-              << " ms, " << st->previous_keys.size() << " previous key(s)";
+              << " ms, replay cache " << st->replay_capacity << " tags, "
+              << st->previous_keys.size() << " previous key(s)";
     return st;
 }
 
@@ -131,6 +158,8 @@ const State &GetState() {
     st = g_state.load(std::memory_order_acquire);
     if (!st) {
         st = BuildFromEnvironment();
+        Replay().per_shard_capacity.store(
+            std::max<size_t>(1, st->replay_capacity / kReplayShards));
         g_state.store(st, std::memory_order_release);
     }
     return *st;
@@ -141,6 +170,10 @@ const State &GetState() {
 void ReplaceState(const State *st) {
     std::lock_guard<std::mutex> lock(g_state_mu);
     g_state.store(st, std::memory_order_release);
+    Replay().per_shard_capacity.store(
+        std::max<size_t>(1, (st ? st->replay_capacity
+                                : kDefaultReplayCapacity) /
+                                kReplayShards));
     for (auto &shard : Replay().shards) {
         std::lock_guard<std::mutex> l(shard.mu);
         shard.expiry.clear();
@@ -205,9 +238,22 @@ Verdict Remember(const char *nonce, int64_t ts_ms, int64_t now_ms,
         shard.next_prune_ms = now_ms + 1000;
     }
     auto it = shard.expiry.find(k);
-    if (it != shard.expiry.end()) return Verdict::kReplayed;
-    if (shard.expiry.size() >= Replay().per_shard_capacity)
+    if (it != shard.expiry.end()) {
+        Replay().replayed_total.fetch_add(1, std::memory_order_relaxed);
+        return Verdict::kReplayed;
+    }
+    if (shard.expiry.size() >= Replay().per_shard_capacity.load()) {
+        if (Replay().overloaded_total.fetch_add(
+                1, std::memory_order_relaxed) %
+                1000 ==
+            0) {
+            LOG(ERROR) << "control-auth: replay cache full ("
+                       << Replay().per_shard_capacity.load() * kReplayShards
+                       << " tags); refusing tags until old ones expire "
+                          "(MC_CONTROL_AUTH_REPLAY_CAPACITY)";
+        }
         return Verdict::kOverloaded;
+    }
     shard.expiry.emplace(k, ts_ms + skew_ms);
     return Verdict::kOk;
 }
@@ -232,6 +278,8 @@ const char *VerdictName(Verdict v) {
             return "replayed tag";
         case Verdict::kOverloaded:
             return "replay cache full";
+        case Verdict::kPredatesBoot:
+            return "made before this process started";
     }
     return "unknown";
 }
@@ -256,12 +304,43 @@ std::string MakeTagAtForTesting(Domain domain, std::string_view bound,
     return BuildTag(st, domain, bound, timestamp_ms);
 }
 
-Verdict VerifyTag(Domain domain, std::string_view tag, std::string_view bound) {
-    const State &st = GetState();
+namespace {
+
+Verdict Precheck(const State &st, std::string_view tag, int64_t now) {
     if (!st.ready) return Verdict::kNotReady;
     if (tag.empty()) return Verdict::kMissing;
     if (tag.size() != kTagSize || memcmp(tag.data(), kMagic, kTagMagicSize))
         return Verdict::kMalformed;
+    const int64_t ts = GetBigEndian64(tag.data() + kTagMagicSize);
+    if (ts < now - st.max_skew_ms || ts > now + st.max_skew_ms)
+        return Verdict::kStale;
+    if (ts < st.boot_ms) return Verdict::kPredatesBoot;
+    return Verdict::kOk;
+}
+
+}  // namespace
+
+Verdict PrecheckTag(std::string_view tag) {
+    return Precheck(GetState(), tag, NowMs());
+}
+
+ReplayCacheStats GetReplayCacheStats() {
+    ReplayCacheStats stats;
+    for (auto &shard : Replay().shards) {
+        std::lock_guard<std::mutex> lock(shard.mu);
+        stats.entries += shard.expiry.size();
+    }
+    stats.capacity = Replay().per_shard_capacity.load() * kReplayShards;
+    stats.replayed_total = Replay().replayed_total.load();
+    stats.overloaded_total = Replay().overloaded_total.load();
+    return stats;
+}
+
+Verdict VerifyTag(Domain domain, std::string_view tag, std::string_view bound) {
+    const State &st = GetState();
+    const int64_t now = NowMs();
+    const Verdict pre = Precheck(st, tag, now);
+    if (pre != Verdict::kOk) return pre;
     constexpr size_t header = kTagMagicSize + 8 + kTagNonceSize;
     auto mac_ok = [&](const std::string &key) {
         auto mac = TagMac(key, domain, tag.substr(0, header), bound);
@@ -273,9 +352,6 @@ Verdict VerifyTag(Domain domain, std::string_view tag, std::string_view bound) {
         ok = mac_ok(st.previous_keys[i]);
     if (!ok) return Verdict::kBadMac;
     const int64_t ts = GetBigEndian64(tag.data() + kTagMagicSize);
-    const int64_t now = NowMs();
-    if (ts < now - st.max_skew_ms || ts > now + st.max_skew_ms)
-        return Verdict::kStale;
     return Remember(tag.data() + kTagMagicSize + 8, ts, now, st.max_skew_ms);
 }
 
@@ -303,10 +379,13 @@ std::string DeriveKey(std::string_view secret, std::string_view label) {
 }
 
 void ConfigureForTesting(bool enabled, std::string secret,
-                         int64_t max_skew_ms) {
+                         int64_t max_skew_ms, int64_t boot_ms,
+                         size_t replay_capacity) {
     auto *st = new State();
     st->enabled = enabled;
     st->max_skew_ms = max_skew_ms;
+    st->boot_ms = boot_ms;
+    if (replay_capacity) st->replay_capacity = replay_capacity;
     if (enabled) {
         if (secret.size() >= kMinSecretBytes) {
             st->key = DeriveKey(secret, kKeyLabel);

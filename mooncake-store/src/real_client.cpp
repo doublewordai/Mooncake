@@ -28,6 +28,7 @@
 #include "real_client.h"
 
 #ifdef WITH_SECURE_KV
+#include "rpc_auth.h"
 #include "secure/entry_guard.h"
 #endif
 #include "embedded_master.h"
@@ -2391,6 +2392,16 @@ int RealClient::health_check() {
     return HC_HEALTHY;
 }
 
+std::string ClientHttpBindHost() {
+#ifdef WITH_SECURE_KV
+    // Unauthenticated: loopback-only in secure mode, like the master's admin
+    // server (rpc_auth.h).
+    return secure::AdminBindHost("0.0.0.0", "store client HTTP server");
+#else
+    return "0.0.0.0";
+#endif
+}
+
 int RealClient::start_http_server(int port) {
     using namespace coro_http;
 
@@ -2399,7 +2410,8 @@ int RealClient::start_http_server(int port) {
         return 0;
     }
 
-    http_server_ = std::make_unique<coro_http_server>(/*thread_num=*/1, port);
+    http_server_ = std::make_unique<coro_http_server>(/*thread_num=*/1, port,
+                                                      ClientHttpBindHost());
 
     http_server_->set_http_handler<GET>(
         "/health", [this](coro_http_request &req, coro_http_response &resp) {

@@ -1,9 +1,13 @@
 // Secure-mode authentication of the store's coro_rpc requests.
 //
 // Each request carries, as its coro_rpc request attachment, a control_auth tag
-// bound to the function it calls (its route key) and to a digest of its
+// bound to the function it calls (its route key), to a digest of its
 // arguments (RpcArgsDigest), so a tag lifted from a suppressed request cannot
-// carry other arguments to the same function. Every handler registered
+// carry other arguments to the same function, and to the server it is for
+// (RpcServerId), so it cannot be replayed to another master or seat sharing
+// the key. control_auth refuses tags made before the server's process
+// started, so a request captured before a restart cannot be replayed to the
+// restarted server either. Every handler registered
 // through RpcWorkerPool::Register or RpcRegistrar is wrapped in AuthedHandler,
 // which checks the tag before the handler body runs and answers a request
 // without a valid one with kUnauthenticated. Clients add the tag in
@@ -50,22 +54,54 @@ bool RpcAuthEnabledForServer();
 // descriptors (rkeys included) from anyone, must not start.
 bool RefuseUnauthenticatedListener(const char *what);
 
-// The address the master's admin/metrics HTTP server (MasterAdminServer:
-// /metrics, key queries, remove_all, drain jobs, tenant quotas) binds to. It
-// has no authentication, so in secure mode it is loopback-only: 127.0.0.1,
-// or MC_SECURE_ADMIN_BIND if set. Off, `requested` is returned unchanged.
-// Read once per call, at server construction.
-std::string AdminBindHost(const std::string &requested);
+// The address an unauthenticated HTTP server binds to: the master's
+// admin/metrics server (MasterAdminServer: /metrics, key queries,
+// remove_all, drain jobs, tenant quotas) and the store client's (health,
+// metrics). In secure mode it is loopback-only: 127.0.0.1, or
+// MC_SECURE_ADMIN_BIND if set. Off, `requested` is returned unchanged. Read
+// once per call, at server construction; `what` names the server in the log.
+std::string AdminBindHost(const std::string &requested,
+                          const char *what = "admin/metrics HTTP server");
 
-// A tag for a call of `func_id` whose arguments have digest `args_digest`
-// (RpcArgsDigest), or empty without a usable key.
-std::string MakeRpcToken(uint32_t func_id, std::string_view args_digest);
+// Prometheus text for control-auth's replay cache (entries, capacity, tags
+// refused as replayed or for want of room), empty when secure mode is off.
+std::string ControlAuthMetricsText();
+
+// The server a request is for, as the client names it from the host and
+// port it dialed: "<ip>:<port>" for an IP literal (normalised: IPv4 in dotted
+// form, IPv6 in brackets), "*:<port>" for a host name, which the client cannot
+// pin to one address. "*" (any server) when MC_SECURE_RPC_BIND_SERVER=0, for
+// clients that reach servers through address translation (a Kubernetes
+// Service), where the server sees another address than the client dialed.
+std::string RpcServerIdForTarget(std::string_view host, std::string_view port);
+// The id a server answers to on a connection whose local end is `address`:
+// "<ip>:<port>" (an IPv4-mapped IPv6 address in IPv4 form).
+std::string RpcServerIdOfEndpoint(const asio::ip::address &address,
+                                  uint32_t port);
+// Whether a request naming `id` is for the server whose id is `local_id`:
+// the same id, "*:<its port>", or "*".
+bool RpcServerIdMatches(std::string_view id, std::string_view local_id);
+
+// The attachment for a call of `func_id` whose arguments have digest
+// `args_digest` (RpcArgsDigest), to server `server_id`: a tag, then the server
+// id. Empty without a usable key.
+std::string MakeRpcToken(uint32_t func_id, std::string_view args_digest,
+                         std::string_view server_id);
+// The checks of CheckRpcTokenOrThrow that need neither the arguments nor the
+// MAC (tag size, magic, timestamp, process start; the server id), so a
+// hopeless request is refused before its arguments are hashed. Throws
+// coro_rpc::rpc_error{kUnauthenticated}.
+void PrecheckRpcTokenOrThrow(std::string_view attachment,
+                             std::string_view local_id);
 // Throws coro_rpc::rpc_error{kUnauthenticated} unless `attachment` is a valid,
-// fresh, unreplayed tag for `func_id` and `args_digest`.
+// fresh, unreplayed tag for `func_id` and `args_digest`, made for this server
+// (`local_id`, RpcServerIdOfEndpoint of the connection's local end).
 void CheckRpcTokenOrThrow(std::string_view attachment, uint32_t func_id,
-                          std::string_view args_digest);
-// What a tag covers: the route key, then the arguments' digest.
-std::string RpcBound(uint32_t func_id, std::string_view args_digest);
+                          std::string_view args_digest,
+                          std::string_view local_id);
+// What a tag covers: the route key, the arguments' digest, the server id.
+std::string RpcBound(uint32_t func_id, std::string_view args_digest,
+                     std::string_view server_id);
 
 // Incremental SHA-256 (rpc_auth.cpp, so OpenSSL stays out of this header).
 class Sha256 {
@@ -146,13 +182,21 @@ std::string RpcArgsDigest(const Args &...args) {
         std::index_sequence_for<Args...>{}, args...);
 }
 
+// `params` belong to the awaiting AuthedHandler::Handle's frame, which
+// outlives this coroutine.
 template <auto Method, typename... Params>
 async_simple::coro::Lazy<void> CheckCurrentRequest(const Params &...params) {
-    // Digest before suspending: the parameters belong to the caller's frame.
-    const std::string digest = RpcArgsDigest<Method>(params...);
     auto *ctx = co_await coro_rpc::get_context_in_coro();
-    CheckRpcTokenOrThrow(ctx->get_request_attachment(),
-                         coro_rpc::func_id<Method>(), digest);
+    const std::string_view attachment = ctx->get_request_attachment();
+    const auto local = ctx->get_local_endpoint();
+    const std::string local_id =
+        RpcServerIdOfEndpoint(local.address, local.port);
+    // Cheap checks first: no hashing for a malformed, stale or misdirected
+    // tag.
+    PrecheckRpcTokenOrThrow(attachment, local_id);
+    const std::string digest = RpcArgsDigest<Method>(params...);
+    CheckRpcTokenOrThrow(attachment, coro_rpc::func_id<Method>(), digest,
+                         local_id);
 }
 
 // Calls Method on a service as the handler coro_rpc would have registered.
@@ -251,8 +295,9 @@ template <auto Method, typename... Args>
 auto SendAuthedRequest(coro_rpc::coro_rpc_client &client, Args &&...args)
     -> decltype(client.template send_request<Method>(
         std::forward<Args>(args)...)) {
-    const std::string token = MakeRpcToken(coro_rpc::func_id<Method>(),
-                                           RpcArgsDigest<Method>(args...));
+    const std::string token = MakeRpcToken(
+        coro_rpc::func_id<Method>(), RpcArgsDigest<Method>(args...),
+        RpcServerIdForTarget(client.get_host(), client.get_port()));
     co_return co_await client.template send_request_with_attachment<Method>(
         std::string_view(token), std::forward<Args>(args)...);
 }

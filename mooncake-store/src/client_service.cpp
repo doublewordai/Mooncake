@@ -777,6 +777,7 @@ void Client::LeaderMonitorThreadMain() {
     // responsiveness, which is driven by the watch.
     constexpr auto kViewChangeTimeout = std::chrono::milliseconds(30000);
     constexpr auto kErrorRetryInterval = std::chrono::milliseconds(1000);
+    constexpr auto kIgnoredViewRecheck = std::chrono::milliseconds(3000);
 
     // A view SwitchLeader judged stale while the client was on
     // `client_version`: the monitor waits for changes after it instead of
@@ -801,8 +802,11 @@ void Client::LeaderMonitorThreadMain() {
             ignored.reset();
         }
 
+        // While a view is ignored the client stays on a master it judged
+        // alive; a client without mounted segments runs no heartbeat, so
+        // re-judge every few seconds rather than at the 30 s re-sync.
         auto view_change = leader_coordinator_->WaitForViewChange(
-            wait_version, kViewChangeTimeout);
+            wait_version, ignored ? kIgnoredViewRecheck : kViewChangeTimeout);
         if (!view_change) {
             LOG(WARNING) << "Failed to wait for leader view change: "
                          << toString(view_change.error());
@@ -5502,8 +5506,9 @@ void Client::StorageHeartbeatThreadMain() {
                 // when asked: keep pinging it.
                 LOG(WARNING) << "Master view " << next_view.leader_address
                              << " (version " << next_view.view_version
-                             << ") is older than the current one; staying on "
-                                "the current master";
+                             << ") was judged stale or is the current one, "
+                                "and the current master answered; staying "
+                                "on it";
                 std::this_thread::sleep_for(
                     std::chrono::milliseconds(fail_ping_interval_ms));
                 continue;

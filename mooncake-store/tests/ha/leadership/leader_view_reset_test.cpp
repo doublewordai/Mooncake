@@ -3,10 +3,14 @@
 // revisions near 1, so the new leader's master_view carries a lower version
 // than the one the client last saw.
 //
-// The decision itself is unit-tested; the end-to-end cases run a real etcd
-// (the binary named by MC_TEST_ETCD_BIN, else skipped), wipe it, and check a
-// client with a mounted segment (heartbeat path) and one without (leader
-// monitor path) both end up on the new leader.
+// The decision itself is unit-tested; the end-to-end cases run a real etcd,
+// wipe it, and check a client with a mounted segment (heartbeat path) and one
+// without (leader monitor path) both end up on the new leader, and that a
+// client stays on an old master for as long as it answers.
+//
+// The end-to-end cases need an etcd binary: MC_TEST_ETCD_BIN=/path/to/etcd
+// (they are skipped without it, so a test job must set it; the DW-1288 Spark
+// runs do).
 
 #include <gtest/gtest.h>
 #include <glog/logging.h>
@@ -183,14 +187,15 @@ class EtcdResetTest : public ::testing::Test {
 
     // An old leader on an etcd that has seen many revisions, then the etcd is
     // replaced by an empty one and another master leads at a lower version.
-    void ResetUnder(const std::function<void()>& before_reset) {
+    void ResetUnder(const std::function<void()>& before_reset,
+                    bool stop_old_master = true) {
         ASSERT_TRUE(a_.Start(InProcMasterConfigBuilder().build()));
         ASSERT_TRUE(b_.Start(InProcMasterConfigBuilder().build()));
         for (int i = 0; i < 200; ++i) Put("filler/" + std::to_string(i), "x");
         old_version_ = PublishView(a_.master_address());
         ASSERT_GT(old_version_, 100);
         before_reset();
-        a_.Stop();
+        if (stop_old_master) a_.Stop();
         WipeEtcd();
         new_version_ = PublishView(b_.master_address());
         ASSERT_LT(new_version_, old_version_);
@@ -226,6 +231,43 @@ TEST_F(EtcdResetTest, ClientWithSegmentsFollowsTheNewLeader) {
         [&] { return CheckSegmentVisible(b_, hostname).value_or(false); }, 60))
         << "client did not move to the new leader " << b_.master_address();
     EXPECT_TRUE(client->IsExist("no-such-key").has_value());
+    ASSERT_TRUE(client->UnmountSegment(segment, size).has_value());
+    client.reset();
+    free(segment);
+}
+
+// The old master is still alive and answering when the new etcd publishes
+// another master at a lower version: the lower version may be a stale read,
+// so the client stays where it is served. Once the old master stops
+// answering, the client follows the view etcd serves.
+TEST_F(EtcdResetTest, ClientStaysOnAnAnsweringMasterThenFollows) {
+    const std::string hostname =
+        "127.0.0.1:" + std::to_string(getFreeTcpPort());
+    std::shared_ptr<Client> client;
+    const size_t size = 16 * 1024 * 1024;
+    void* segment = allocate_buffer_allocator_memory(size);
+    ASSERT_NE(nullptr, segment);
+    ResetUnder(
+        [&] {
+            client = MakeClient(hostname);
+            ASSERT_NE(nullptr, client);
+            ASSERT_TRUE(client->MountSegment(segment, size).has_value());
+            ASSERT_TRUE(WaitFor(
+                [&] {
+                    return CheckSegmentVisible(a_, hostname).value_or(false);
+                },
+                10));
+        },
+        /*stop_old_master=*/false);
+    // Several re-checks (every ~3 s) later, still on the old master.
+    std::this_thread::sleep_for(std::chrono::seconds(10));
+    EXPECT_TRUE(client->is_ping_healthy());
+    EXPECT_FALSE(CheckSegmentVisible(b_, hostname).value_or(false));
+    a_.Stop();
+    EXPECT_TRUE(WaitFor(
+        [&] { return CheckSegmentVisible(b_, hostname).value_or(false); }, 60))
+        << "client did not move to " << b_.master_address()
+        << " after the old master stopped";
     ASSERT_TRUE(client->UnmountSegment(segment, size).has_value());
     client.reset();
     free(segment);

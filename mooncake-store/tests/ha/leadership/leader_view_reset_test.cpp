@@ -22,6 +22,7 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "client_service.h"
 #include "common/client_buffer_allocation.h"
@@ -86,7 +87,9 @@ class EtcdResetTest : public ::testing::Test {
         char pattern[] = "/tmp/mooncake-etcd-reset-XXXXXX";
         ASSERT_NE(nullptr, mkdtemp(pattern));
         dir_ = pattern;
-        const auto ports = getFreeTcpPorts(2);
+        // The etcd client is process-global and bound to its first
+        // endpoints, so every test reuses one pair of ports.
+        static const std::vector<int> ports = getFreeTcpPorts(2);
         ASSERT_EQ(2u, ports.size());
         client_port_ = ports[0];
         peer_port_ = ports[1];
@@ -237,9 +240,11 @@ TEST_F(EtcdResetTest, ClientWithoutSegmentsFollowsTheNewLeader) {
         ASSERT_TRUE(client->IsExist("no-such-key").has_value());
     });
     // No heartbeat runs: the leader monitor must judge the lower version by
-    // asking the old master, find it gone, and switch.
+    // asking the old master, find it gone, and switch. Its watch, resumed at
+    // the old etcd's revision, sees nothing on the new one, so this takes up
+    // to its 30 s re-sync.
     EXPECT_TRUE(WaitFor(
-        [&] { return client->IsExist("no-such-key").has_value(); }, 60))
+        [&] { return client->IsExist("no-such-key").has_value(); }, 90))
         << "client did not move to the new leader " << b_.master_address();
 }
 

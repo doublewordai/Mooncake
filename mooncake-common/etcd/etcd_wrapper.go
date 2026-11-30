@@ -853,6 +853,39 @@ func EtcdStorePutWrapper(key *C.char, keySize C.int, value *C.char, valueSize C.
 	return 0
 }
 
+// Put a key on a lease of its own, granted here with `ttl` seconds: the key
+// disappears when the lease expires unless it is written again first. The
+// lease id is returned so the caller can revoke it once a newer put has
+// replaced it.
+//
+//export EtcdStorePutWithTTLWrapper
+func EtcdStorePutWithTTLWrapper(key *C.char, keySize C.int, value *C.char, valueSize C.int, ttl int64, leaseId *int64, errMsg **C.char) int {
+	cli := getStoreClient()
+	if cli == nil {
+		*errMsg = C.CString("etcd client not initialized")
+		return -1
+	}
+	k := C.GoStringN(key, keySize)
+	v := C.GoStringN(value, valueSize)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	lease, err := cli.Grant(ctx, ttl)
+	if err != nil {
+		*errMsg = C.CString(err.Error())
+		return -1
+	}
+	if _, err = cli.Put(ctx, k, v, clientv3.WithLease(lease.ID)); err != nil {
+		// Best effort: an unused lease expires on its own.
+		rctx, rcancel := context.WithTimeout(context.Background(), time.Second)
+		cli.Revoke(rctx, lease.ID)
+		rcancel()
+		*errMsg = C.CString(err.Error())
+		return -1
+	}
+	*leaseId = int64(lease.ID)
+	return 0
+}
+
 // Create key if absent (CAS on CreateRevision==0).
 // Return:
 // - 0 on success

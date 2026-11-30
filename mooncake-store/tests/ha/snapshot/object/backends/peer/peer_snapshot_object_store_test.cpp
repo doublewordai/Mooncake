@@ -12,6 +12,7 @@
 #include <ylt/coro_rpc/coro_rpc_client.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -46,10 +47,15 @@ namespace fs = std::filesystem;
 const std::string kCluster = "clusterA";
 const std::string kOwner = "101";
 
+// An in-memory KV with etcd's expiring keys: a key put with a TTL is gone
+// once the TTL has passed without another put.
 class MemBackend final : public HaKvBackend {
    public:
+    using Clock = std::chrono::steady_clock;
+
     ErrorCode Get(std::string_view key, std::string& value) override {
         std::lock_guard<std::mutex> lock(mutex_);
+        Expire();
         auto it = values_.find(std::string(key));
         if (it == values_.end()) return ErrorCode::ETCD_KEY_NOT_EXIST;
         value = it->second;
@@ -58,11 +64,13 @@ class MemBackend final : public HaKvBackend {
     ErrorCode Put(std::string_view key, std::string_view value) override {
         std::lock_guard<std::mutex> lock(mutex_);
         values_[std::string(key)] = std::string(value);
+        expiry_.erase(std::string(key));
         return ErrorCode::OK;
     }
     ErrorCode Range(std::string_view begin, std::string_view end, size_t limit,
                     std::vector<KvPair>& out) override {
         std::lock_guard<std::mutex> lock(mutex_);
+        Expire();
         out.clear();
         for (auto it = values_.lower_bound(std::string(begin));
              it != values_.end() && it->first < end; ++it) {
@@ -82,6 +90,7 @@ class MemBackend final : public HaKvBackend {
     ErrorCode Txn(const KvTxn& txn) override {
         if (before_txn) before_txn();
         std::lock_guard<std::mutex> lock(mutex_);
+        Expire();
         for (const auto& c : txn.compares) {
             auto it = values_.find(c.key);
             if (c.kind == KvCompareKind::kKeyNotExists) {
@@ -91,21 +100,52 @@ class MemBackend final : public HaKvBackend {
                     return ErrorCode::ETCD_TRANSACTION_FAIL;
             }
         }
-        for (const auto& put : txn.puts) values_[put.key] = put.value;
+        for (const auto& put : txn.puts) {
+            values_[put.key] = put.value;
+            expiry_.erase(put.key);
+        }
+        return ErrorCode::OK;
+    }
+    bool SupportsTtl() const override { return ttl_supported; }
+    ErrorCode PutWithTtl(std::string_view key, std::string_view value,
+                         std::chrono::seconds ttl) override {
+        if (!ttl_supported) return ErrorCode::INVALID_PARAMS;
+        return PutExpiring(key, value, ttl);
+    }
+    // Tests may give shorter leases than etcd's whole seconds.
+    ErrorCode PutExpiring(std::string_view key, std::string_view value,
+                          Clock::duration ttl) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        values_[std::string(key)] = std::string(value);
+        expiry_[std::string(key)] = Clock::now() + ttl;
         return ErrorCode::OK;
     }
     size_t CountPrefix(const std::string& prefix) {
         std::lock_guard<std::mutex> lock(mutex_);
+        Expire();
         size_t n = 0;
         for (const auto& [key, value] : values_) n += key.starts_with(prefix);
         return n;
     }
 
     std::function<void()> before_txn;
+    bool ttl_supported = true;
 
    private:
+    void Expire() {
+        const auto now = Clock::now();
+        for (auto it = expiry_.begin(); it != expiry_.end();) {
+            if (it->second <= now) {
+                values_.erase(it->first);
+                it = expiry_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
     std::mutex mutex_;
     std::map<std::string, std::string> values_;
+    std::map<std::string, Clock::time_point> expiry_;
 };
 
 class PeerSnapshotStoreTest : public ::testing::Test {
@@ -441,6 +481,42 @@ TEST_F(PeerSnapshotStoreTest, LongDeadEntriesAreRemoved) {
     Stop(0);  // a master that stops cleanly leaves at once
     EXPECT_EQ(ErrorCode::ETCD_KEY_NOT_EXIST,
               backend_.Get(prefix + Address(0), ignored));
+}
+
+// A master killed without leaving keeps holding nothing: its leased entry
+// goes when the lease does, whatever the clocks of the hosts say.
+TEST_F(PeerSnapshotStoreTest, ExpiredLeaseStopsCountingForPruning) {
+    AppendBatches(1, 6);
+    auto& a = Start(0);
+    const auto id = Publish(a, 5, 10);
+    a.Tick();
+    const std::string prefix = PeerSnapshotRegistryPrefix(kCluster);
+    std::string mine;
+    ASSERT_EQ(ErrorCode::OK, backend_.Get(prefix + a.address(), mine));
+    EXPECT_NE(std::string::npos, mine.find("\"leased\":true")) << mine;
+    // A dead master whose clock ran an hour fast: by wall clock its entry
+    // would look fresh for an hour; on a lease it lasts the lease.
+    const int64_t future_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch())
+            .count() +
+        3600 * 1000;
+    backend_.PutExpiring(prefix + "127.0.0.1:1",
+                         R"({"address":"127.0.0.1:1","leased":true,"held":[")" +
+                             id + R"("],"updated_ms":)" +
+                             std::to_string(future_ms) + "}",
+                         std::chrono::milliseconds(300));
+    const std::string artifacts = root_ + "/batch-oplog/" + id + "/";
+    EXPECT_TRUE(a.RetainedForPruning(artifacts));
+    std::this_thread::sleep_for(std::chrono::milliseconds(400));
+    EXPECT_FALSE(a.RetainedForPruning(artifacts));
+    // An unleased entry with that timestamp still counts (the old rule, for
+    // backends without expiring keys).
+    backend_.ttl_supported = false;
+    backend_.Put(prefix + "127.0.0.1:1",
+                 R"({"address":"127.0.0.1:1","held":[")" + id +
+                     R"("],"updated_ms":)" + std::to_string(future_ms) + "}");
+    EXPECT_TRUE(a.RetainedForPruning(artifacts));
 }
 
 TEST_F(PeerSnapshotStoreTest, ServesOnlyTheSnapshotNamespace) {

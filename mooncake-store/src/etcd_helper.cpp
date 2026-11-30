@@ -394,6 +394,25 @@ ErrorCode EtcdHelper::Put(const char* key, const size_t key_size,
     return ErrorCode::OK;
 }
 
+ErrorCode EtcdHelper::PutWithTtl(const char* key, const size_t key_size,
+                                 const char* value, const size_t value_size,
+                                 int64_t ttl_sec, EtcdLeaseId& lease_id) {
+    char* err_msg = nullptr;
+    GoInt64 go_lease_id = 0;
+    int ret = EtcdStorePutWithTTLWrapper(
+        const_cast<char*>(key), (int)key_size, const_cast<char*>(value),
+        (int)value_size, static_cast<GoInt64>(ttl_sec), &go_lease_id,
+        &err_msg);
+    if (ret != 0) {
+        LOG(ERROR) << "key=" << std::string(key, key_size)
+                   << ", ttl=" << ttl_sec << ", error=" << err_msg;
+        free(err_msg);
+        return ErrorCode::ETCD_OPERATION_ERROR;
+    }
+    lease_id = static_cast<EtcdLeaseId>(go_lease_id);
+    return ErrorCode::OK;
+}
+
 ErrorCode EtcdHelper::Create(const char* key, const size_t key_size,
                              const char* value, const size_t value_size) {
     char* err_msg = nullptr;
@@ -683,6 +702,19 @@ ErrorCode EtcdHelper::Put(const char* key, const size_t key_size,
     (void)key_size;
     (void)value;
     (void)value_size;
+    LOG(FATAL) << "Etcd is not enabled in compilation";
+    return ErrorCode::ETCD_OPERATION_ERROR;
+}
+
+ErrorCode EtcdHelper::PutWithTtl(const char* key, const size_t key_size,
+                                 const char* value, const size_t value_size,
+                                 int64_t ttl_sec, EtcdLeaseId& lease_id) {
+    (void)key;
+    (void)key_size;
+    (void)value;
+    (void)value_size;
+    (void)ttl_sec;
+    (void)lease_id;
     LOG(FATAL) << "Etcd is not enabled in compilation";
     return ErrorCode::ETCD_OPERATION_ERROR;
 }

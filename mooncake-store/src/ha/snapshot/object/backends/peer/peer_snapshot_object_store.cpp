@@ -228,6 +228,10 @@ PeerSnapshotObjectStore::PeerSnapshotObjectStore(
                                     "' (want host:port)");
     }
     if (options_.min_holders == 0) options_.min_holders = 1;
+    // A leased entry must be renewed well inside its lease.
+    if (options_.announce_every * 2 > options_.peer_stale_after) {
+        options_.announce_every = options_.peer_stale_after / 3;
+    }
     base_ = fs::canonical(options_.local_path);
     service_ = std::make_unique<PeerSnapshotService>(base_, namespace_prefix_);
     const std::string bind =
@@ -378,17 +382,25 @@ std::vector<PeerSnapshotObjectStore::Peer> PeerSnapshotObjectStore::LivePeers(
         }
         const std::string address = root.get("address", "").asString();
         const int64_t updated = root.get("updated_ms", 0).asInt64();
-        // A master that died without leaving (SIGKILL, a lost node) leaves
-        // its entry behind; anyone may remove it once it is long dead.
-        if (expired && now - updated > kExpireAfterStaleFactor *
-                                           options_.peer_stale_after.count()) {
-            expired->push_back(kv.key);
+        // A leased entry is there while its master keeps renewing it: the
+        // backend's clock decides, not this host's against the writer's.
+        const bool leased =
+            backend_.SupportsTtl() && root.get("leased", false).asBool();
+        if (!leased) {
+            // A master that died without leaving (SIGKILL, a lost node)
+            // leaves an unleased entry behind; anyone may remove it once it
+            // is long dead.
+            if (expired &&
+                now - updated >
+                    kExpireAfterStaleFactor * options_.peer_stale_after.count()) {
+                expired->push_back(kv.key);
+            }
+            if (now - updated > options_.peer_stale_after.count()) continue;
         }
-        if (address.empty() || address == options_.advertise_address ||
-            now - updated > options_.peer_stale_after.count()) {
+        if (address.empty() || address == options_.advertise_address) {
             continue;
         }
-        Peer peer{.address = address, .held = {}};
+        Peer peer{.address = address, .held = {}, .leased = leased};
         for (const auto& id : root["held"]) peer.held.insert(id.asString());
         peers.push_back(std::move(peer));
     }
@@ -644,8 +656,16 @@ void PeerSnapshotObjectStore::Announce(bool force) {
         return;
     }
     root["updated_ms"] = Json::Int64(WallMs());
-    const ErrorCode err =
-        backend_.Put(registry_key_, Json::writeString(builder, root));
+    ErrorCode err;
+    if (backend_.SupportsTtl()) {
+        root["leased"] = true;
+        const auto ttl = std::chrono::ceil<std::chrono::seconds>(
+            std::max(options_.peer_stale_after, std::chrono::milliseconds(1)));
+        err = backend_.PutWithTtl(registry_key_,
+                                  Json::writeString(builder, root), ttl);
+    } else {
+        err = backend_.Put(registry_key_, Json::writeString(builder, root));
+    }
     if (err == ErrorCode::OK) {
         last_announced_ = what;
         last_announce_ = now;

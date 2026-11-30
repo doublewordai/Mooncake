@@ -11,8 +11,12 @@
 //
 // Peers find each other through etcd: each announces its address and the
 // snapshots it holds, verified, under PeerSnapshotRegistryPrefix(cluster),
-// refreshing the entry periodically; entries not refreshed within the stale
-// window are ignored.
+// refreshing the entry periodically. On a backend with expiring keys (etcd)
+// the entry is written on a lease of the stale window, so a master that dies
+// without leaving drops out when its lease expires, by the backend's clock
+// alone; entries of other backends (and unleased entries an older build
+// wrote) are judged by the wall-clock time they carry instead and ignored
+// once older than the stale window.
 //
 // Selected with snapshot_object_store_type=peer; configured from the
 // environment (PeerSnapshotStoreOptions::FromEnvironment):
@@ -75,6 +79,8 @@ struct PeerSnapshotStoreOptions {
     // The registry entry is rewritten when what it says changes, and at least
     // this often otherwise.
     std::chrono::milliseconds announce_every{10000};
+    // The registry entry's lease (rounded up to whole seconds), or, for
+    // unleased entries, how old an entry's timestamp may be.
     std::chrono::milliseconds peer_stale_after{30000};
     // Zero disables the reset to empty.
     std::chrono::milliseconds reset_grace{60000};
@@ -172,6 +178,8 @@ class PeerSnapshotObjectStore final : public SnapshotObjectStore {
     struct Peer {
         std::string address;
         std::set<std::string> held;
+        // The entry lives on a lease: its presence says the master is alive.
+        bool leased{false};
     };
 
     // Fetches `key` from a live peer into the local directory. Returns

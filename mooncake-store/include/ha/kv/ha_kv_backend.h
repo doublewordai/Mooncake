@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -48,6 +49,16 @@ class HaKvBackend {
                                   std::string_view end_key) = 0;
     virtual bool SupportsTxn() const = 0;
     virtual ErrorCode Txn(const KvTxn& txn) = 0;
+
+    // Keys that expire: PutWithTtl writes `key` so that the backend deletes
+    // it `ttl` after this write unless it is written again first. Backends
+    // without expiry return false / INVALID_PARAMS.
+    virtual bool SupportsTtl() const { return false; }
+    virtual ErrorCode PutWithTtl(std::string_view /*key*/,
+                                 std::string_view /*value*/,
+                                 std::chrono::seconds /*ttl*/) {
+        return ErrorCode::INVALID_PARAMS;
+    }
 };
 
 }  // namespace mooncake

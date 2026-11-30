@@ -1,0 +1,95 @@
+# doublewordai fork: build and run the tests for the fork's own patches on PRs into, and pushes to, the dw/** lines.
+# ci.yml only runs for main and release/**, so without this a PR against dw/v0.3.14 gets no build or test at all.
+# It is deliberately narrow: the full upstream suite stays on ci.yml. Also callable from the fork's build workflows.
+name: dw fork CI (patched tests)
+on:
+  pull_request:
+    branches: ['dw/**']
+    types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches: ['dw/v*']
+  workflow_call: {}
+  workflow_dispatch: {}
+permissions:
+  contents: read
+concurrency:
+  group: dw-fork-ci-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name == 'workflow_call' && 'call' || 'direct' }}
+  cancel-in-progress: true
+jobs:
+  patched-tests:
+    name: Fork patch tests (uds socket, dummy client, TCP GPU staging)
+    runs-on: ubuntu-22.04
+    env:
+      CI: "true"
+      SCCACHE_GHA_ENABLED: "true"
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+
+    - name: Set up Python 3.12
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@stable
+
+    - name: Free up disk space
+      uses: ./.github/actions/free-disk-space
+
+    - name: Install CUDA Toolkit
+      uses: Jimver/cuda-toolkit@v0.2.24
+      with:
+        cuda: '12.8.1'
+        linux-local-args: '["--toolkit"]'
+        method: 'network'
+        sub-packages: '["nvcc"]'
+
+    - name: Install build utilities and dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y ninja-build
+        sudo bash -x dependencies.sh -y
+        echo "/usr/local/go/bin" >> "$GITHUB_PATH"
+      shell: bash
+
+    - name: Set up compiler cache
+      uses: ./.github/actions/setup-sccache
+
+    # Same configuration as ci.yml's unit-tests job.
+    - name: Configure project with unit tests
+      run: |
+        cmake -S . -B build -G Ninja \
+          -DUSE_HTTP=ON \
+          -DUSE_CXL=ON \
+          -DUSE_UB=ON \
+          -DUSE_ETCD=ON \
+          -DUSE_CUDA=ON \
+          -DUSE_MNNVL=ON \
+          -DWITH_P2P_STORE=ON \
+          -DWITH_CONDUCTOR=ON \
+          -DSTORE_USE_ETCD=ON \
+          -DCMAKE_BUILD_TYPE=Release \
+          -DBUILD_UNIT_TESTS=ON \
+          -DENABLE_SCCACHE=ON
+      shell: bash
+
+    - name: Configure CUDA driver runtime
+      uses: ./.github/actions/setup-cuda-runtime
+
+    - name: Build the patched tests and binaries
+      run: |
+        cmake --build build --parallel 128 --target \
+          dummy_client_restart_test uds_transport_test \
+          dummy_client_get_buffer_test dummy_client_probe_key_test \
+          tcp_cuda_staging_test tcp_transport_test \
+          mooncake_client mooncake_master
+      shell: bash
+
+    # tcp_cuda_staging_test's GPU cases skip on runners without a GPU; its host paths still run.
+    - name: Run the patched tests
+      run: |
+        ctest --test-dir build --output-on-failure --no-tests=error -R \
+          '^(dummy_client_restart_test|uds_transport_test|dummy_client_get_buffer_test|dummy_client_probe_key_test|dummy_client_object_checksum_test|tcp_cuda_staging_test|tcp_transport_test)$'
+      shell: bash

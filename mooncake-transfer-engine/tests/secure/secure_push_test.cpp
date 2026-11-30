@@ -511,6 +511,53 @@ TEST_F(SecurePushTest, UnauthenticatedCommitIsRefused) {
     for (size_t i = 0; i < dst.size(); ++i) ASSERT_EQ(dst.data()[i], 0x77);
 }
 
+// A receiver that restarts (same segment name, empty replay guard) must not
+// accept a request captured from a push to its previous run: requests are
+// bound to the boot id it draws at start.
+TEST_F(SecurePushTest, RequestFromBeforeAReceiverRestartIsRefused) {
+    const int port = 17314;
+    auto start = [&](Node& n) {
+        n.engine = std::make_unique<TransferEngine>(false);
+        ASSERT_EQ(n.engine->init("P2PHANDSHAKE",
+                                 "127.0.0.1:" + std::to_string(port),
+                                 "127.0.0.1", port),
+                  0);
+        n.xport = dynamic_cast<SecureTransport*>(
+            n.engine->installTransport("tcp", nullptr));
+        ASSERT_NE(n.xport, nullptr);
+    };
+    Node d;
+    ASSERT_NO_FATAL_FAILURE(start(d));
+    std::vector<std::string> frames;
+    {
+        Buf src(A(), 1 << 16, 0x44);
+        Buf dst(d, 1 << 16, 0);
+        auto seg = Open(A(), d);
+        A().xport->push_service()->test_hooks().on_frame_sent =
+            [&](const std::string& f) { frames.push_back(f); };
+        ASSERT_EQ(Transfer(A(), seg, {{src.data(), dst.data(), 4096}}),
+                  Transport::TransferStatusEnum::COMPLETED);
+        A().xport->push_service()->test_hooks() = {};
+    }
+    ASSERT_EQ(frames.size(), 2u);  // RESERVE, COMMIT
+    const std::string old_boot = d.xport->push_service()->boot_id();
+    // The receiver restarts under the same name.
+    d.xport = nullptr;
+    d.engine.reset();
+    ASSERT_NO_FATAL_FAILURE(start(d));
+    auto* rx = d.xport->push_service();
+    Buf landing(d, 1 << 16, 0);  // turns the receiver on, as a decode does
+    ASSERT_EQ(rx->EnableReceiver(landing.data()), 0);
+    ASSERT_NE(rx->boot_id(), old_boot);
+    const auto rejected = rx->rejected_requests();
+    // The captured RESERVE, replayed: never seen by this run's replay guard,
+    // so only the boot binding can refuse it.
+    EXPECT_TRUE(SecurePushService::SendRawFrameForTesting(
+                    rx->control_host(), rx->control_port(), frames[0], 5000)
+                    .empty());
+    EXPECT_EQ(rx->rejected_requests(), rejected + 1);
+}
+
 TEST_F(SecurePushTest, DestinationOutsideRegisteredMemoryIsRefused) {
     Buf src(A(), 1 << 16, 0x33);
     Buf dst(B(), 1 << 16, 0);

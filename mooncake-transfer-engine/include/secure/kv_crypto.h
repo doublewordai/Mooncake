@@ -251,6 +251,14 @@ class AeadBackend {
 // The always-available OpenSSL backend (host memory only).
 AeadBackend& HostAeadBackend();
 
+// Tests: called by the host backend's Open after it copied each piece of
+// ciphertext into its private chunk and before it decrypts it, with the
+// piece's source (the caller's, possibly fabric-writable, memory). A test
+// rewrites the source there to check the decrypt reads only the copy. Null
+// (the default) to remove.
+using OpenChunkHook = void (*)(const void* source, size_t n, void* ctx);
+void SetOpenChunkHookForTesting(OpenChunkHook hook, void* ctx);
+
 // Registers an additional backend (process-wide, e.g. a CUDA one). Backends
 // are tried most-recently-registered first; the host backend is the fallback.
 void RegisterAeadBackend(std::shared_ptr<AeadBackend> backend);

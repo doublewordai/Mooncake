@@ -174,6 +174,9 @@ bool StreamUpdate(EVP_CIPHER_CTX* ctx, UpdateFn update, const ConstSpan* in,
 // chunk is small enough to stay in L1/L2 between the copy and the decrypt.
 constexpr size_t kOpenChunk = 64u << 10;
 
+std::atomic<OpenChunkHook> g_open_chunk_hook{nullptr};
+std::atomic<void*> g_open_chunk_hook_ctx{nullptr};
+
 uint8_t* ThreadOpenChunk() {
     alignas(64) thread_local uint8_t chunk[kOpenChunk];
     return chunk;
@@ -200,7 +203,10 @@ bool StreamDecryptPrivate(EVP_CIPHER_CTX* ctx, const ConstSpan* in,
         }
         const size_t n =
             std::min({in[ii].size - io, out[oi].size - oo, kOpenChunk});
-        std::memcpy(chunk, static_cast<const uint8_t*>(in[ii].data) + io, n);
+        const auto* source = static_cast<const uint8_t*>(in[ii].data) + io;
+        std::memcpy(chunk, source, n);
+        if (auto hook = g_open_chunk_hook.load(std::memory_order_acquire))
+            hook(source, n, g_open_chunk_hook_ctx.load());
         int outl = 0;
         if (EVP_DecryptUpdate(ctx, static_cast<uint8_t*>(out[oi].data) + oo,
                               &outl, chunk, static_cast<int>(n)) != 1 ||
@@ -494,6 +500,11 @@ std::shared_ptr<const KeyRing> LoadKeyRing(const SecureConfig& cfg, Error* err,
 AeadBackend& HostAeadBackend() {
     static OpenSslBackend* b = new OpenSslBackend();
     return *b;
+}
+
+void SetOpenChunkHookForTesting(OpenChunkHook hook, void* ctx) {
+    g_open_chunk_hook_ctx.store(ctx);
+    g_open_chunk_hook.store(hook, std::memory_order_release);
 }
 
 void RegisterAeadBackend(std::shared_ptr<AeadBackend> backend) {

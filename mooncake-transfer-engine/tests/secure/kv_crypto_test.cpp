@@ -164,10 +164,46 @@ TEST_P(CryptoTest, OpenAcrossPrivateChunksAndInPlace) {
 }
 
 // The sealed bytes may lie in memory a fabric peer writes while they are
-// opened. A writer flipping ciphertext back and forth during the open must
-// never get an open to succeed with plaintext other than what was sealed:
-// each byte must be authenticated and decrypted from the same read.
-TEST_P(CryptoTest, ConcurrentWriterNeverYieldsForgedPlaintext) {
+// opened. Deterministically: right after each piece is copied into the
+// private chunk (and before it is decrypted), the source is overwritten.
+// The open must still succeed with what was sealed, since it decrypts only
+// the copy; an open that read the source again would fail or decrypt the
+// new bytes, and one without a copy never calls the hook.
+TEST_P(CryptoTest, SourceRewrittenAfterTheCopyIsNotRead) {
+    auto ring = Ring({11});
+    Error e;
+    auto sealer = Sealer::Create(ring, Purpose::kTransfer, GetParam(), &e);
+    ASSERT_TRUE(sealer) << ToString(e);
+    Opener opener(ring);
+    const size_t n = (1u << 20) + 333;
+    auto pt = Random(n, 13);
+    auto sealed = SealOne(*sealer, pt, "h");
+    struct Ctx {
+        int calls = 0;
+    } ctx;
+    SetOpenChunkHookForTesting(
+        [](const void* source, size_t len, void* c) {
+            ++static_cast<Ctx*>(c)->calls;
+            auto* p = const_cast<uint8_t*>(static_cast<const uint8_t*>(source));
+            for (size_t i = 0; i < len; i += 97) p[i] ^= 0x5a;
+        },
+        &ctx);
+    std::vector<uint8_t> got(n);
+    MutableSpan out{got.data(), got.size()};
+    const Error r = opener.Open({sealed.bytes.data(), sealed.bytes.size()},
+                                Purpose::kTransfer, {"h", 1}, &out, 1);
+    SetOpenChunkHookForTesting(nullptr, nullptr);
+    EXPECT_GT(ctx.calls, 1);
+    EXPECT_EQ(r, Error::kOk);
+    EXPECT_EQ(got, pt);
+}
+
+// The same property under a real race, as a stress test (opt in with
+// MC_SECURE_STRESS=1; it races on purpose, so thread sanitizers flag it): a
+// writer toggling one ciphertext byte during opens must never get an open to
+// succeed with plaintext other than what was sealed.
+TEST_P(CryptoTest, StressConcurrentWriterNeverYieldsForgedPlaintext) {
+    if (!getenv("MC_SECURE_STRESS")) GTEST_SKIP() << "MC_SECURE_STRESS=1";
     auto ring = Ring({10});
     Error e;
     auto sealer = Sealer::Create(ring, Purpose::kTransfer, GetParam(), &e);

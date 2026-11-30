@@ -239,6 +239,10 @@ class AeadBackend {
     // for the CPU backend; device or host-pinned memory for a GPU backend).
     virtual bool CanAccess(const void* p, size_t n) const = 0;
     virtual Error Seal(const AeadCall& call) = 0;
+    // `call.in` may be memory a fabric peer can write while it is opened. An
+    // implementation must read each ciphertext byte once (or from a private
+    // copy), so the bytes it authenticates are the bytes it decrypts; the
+    // host backend copies each chunk into a per-thread buffer first.
     virtual Error Open(const AeadCall& call) = 0;
 };
 

@@ -123,9 +123,6 @@ namespace secure {
 //                                  engine's segment name)
 //   MC_SECURE_P2D_PORT             control port (default: ephemeral)
 //   MC_SECURE_P2D_TIMEOUT_MS       per-step timeout (30000)
-//   MC_SECURE_P2D_RX_COPY          1 (default): copy each sealed segment out
-//                                  of the remotely writable slot before
-//                                  opening it; 0: open in place
 //   MC_SECURE_P2D_MAX_CONNS        authenticated control connections (1024)
 //   MC_SECURE_P2D_MAX_PREAUTH      unauthenticated control connections (256)
 //   MC_SECURE_P2D_MAX_PREAUTH_PER_IP  of those, from one address (64)
@@ -150,7 +147,6 @@ struct PushOptions {
     std::string host;
     int port = 0;
     int timeout_ms = 30000;
-    bool rx_copy = true;
     size_t max_conns = 1024;
     size_t max_preauth = 256;
     size_t max_preauth_per_ip = 64;
@@ -204,7 +200,6 @@ enum class PushStage : int {
     kWriteWait,  // sender committer: waiting for a write to complete
     kAckWait,    // sender committer: waiting for an ACK (no free slot)
     kPush,       // sender: a whole push, start -> last ACK (per push)
-    kRxCopy,     // receiver: copying a sealed segment out of its slot
     kOpen,       // receiver: verifying and decrypting a segment
     kH2D,        // receiver: pinned host -> device copy of a segment
     kCount

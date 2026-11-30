@@ -160,6 +160,55 @@ bool StreamUpdate(EVP_CIPHER_CTX* ctx, UpdateFn update, const ConstSpan* in,
     return true;
 }
 
+// Opening reads ciphertext through a private per-thread buffer, one chunk
+// at a time. The sealed bytes may lie in memory a fabric peer can write (a
+// store segment, push staging, a receive slot), and a generic GCM
+// implementation reads each chunk twice, once for GHASH and once for the
+// keystream XOR: a writer racing between the two passes would have one
+// version of the bytes authenticated and another decrypted. A copy into
+// memory nobody else can write makes both passes see the same bytes. The
+// chunk is small enough to stay in L1/L2 between the copy and the decrypt.
+constexpr size_t kOpenChunk = 64u << 10;
+
+uint8_t* ThreadOpenChunk() {
+    alignas(64) thread_local uint8_t chunk[kOpenChunk];
+    return chunk;
+}
+
+// Decrypts `in` (gather) into `out` (scatter) as StreamUpdate does, but
+// copies each piece of ciphertext into ThreadOpenChunk() first and decrypts
+// from there: each input byte is read exactly once, by the copy.
+bool StreamDecryptPrivate(EVP_CIPHER_CTX* ctx, const ConstSpan* in,
+                          size_t in_count, const MutableSpan* out,
+                          size_t out_count) {
+    uint8_t* chunk = ThreadOpenChunk();
+    size_t ii = 0, io = 0, oi = 0, oo = 0;
+    while (ii < in_count && oi < out_count) {
+        if (io == in[ii].size) {
+            ++ii;
+            io = 0;
+            continue;
+        }
+        if (oo == out[oi].size) {
+            ++oi;
+            oo = 0;
+            continue;
+        }
+        const size_t n =
+            std::min({in[ii].size - io, out[oi].size - oo, kOpenChunk});
+        std::memcpy(chunk, static_cast<const uint8_t*>(in[ii].data) + io, n);
+        int outl = 0;
+        if (EVP_DecryptUpdate(ctx, static_cast<uint8_t*>(out[oi].data) + oo,
+                              &outl, chunk, static_cast<int>(n)) != 1 ||
+            static_cast<size_t>(outl) != n) {
+            return false;
+        }
+        io += n;
+        oo += n;
+    }
+    return true;
+}
+
 class OpenSslBackend final : public AeadBackend {
    public:
     const char* name() const override { return "openssl-host"; }
@@ -230,8 +279,7 @@ class OpenSslBackend final : public AeadBackend {
                     static_cast<int>(c.aad[i].size)) != 1)
                 return Error::kCryptoError;
         }
-        if (!StreamUpdate(ctx, EVP_DecryptUpdate, c.in, c.in_count, c.out,
-                          c.out_count))
+        if (!StreamDecryptPrivate(ctx, c.in, c.in_count, c.out, c.out_count))
             return Error::kCryptoError;
         uint8_t tag[kTagSize];
         std::memcpy(tag, c.tag_in, kTagSize);

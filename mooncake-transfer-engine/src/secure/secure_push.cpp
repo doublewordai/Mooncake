@@ -380,9 +380,6 @@ bool IdleConnAlive(int fd) {
 
 // --------------------------------------------------------------- memory --
 
-// Private copy of a remotely writable receive slot (see OpenSegment).
-thread_local std::vector<uint8_t> t_private;
-
 // ----------------------------------------------------------- replay guard --
 
 class ReplayGuard {
@@ -526,7 +523,6 @@ PushOptions PushOptions::FromEnv() {
     o.port = static_cast<int>(EnvSize("MC_SECURE_P2D_PORT", 0));
     o.timeout_ms = static_cast<int>(
         std::max<size_t>(100, EnvSize("MC_SECURE_P2D_TIMEOUT_MS", 30000)));
-    o.rx_copy = EnvSize("MC_SECURE_P2D_RX_COPY", 1) != 0;
     o.max_conns =
         std::max<size_t>(1, EnvSize("MC_SECURE_P2D_MAX_CONNS", o.max_conns));
     o.max_preauth = std::max<size_t>(
@@ -656,7 +652,6 @@ const char* PushStageName(PushStage s) {
         case PushStage::kWriteWait: return "wait_write";
         case PushStage::kAckWait: return "wait_ack";
         case PushStage::kPush: return "push";
-        case PushStage::kRxCopy: return "rx_copy";
         case PushStage::kOpen: return "open";
         case PushStage::kH2D: return "h2d";
         default: return "?";
@@ -1003,7 +998,7 @@ struct SecurePushService::Receiver {
         uint64_t lease_id = 0;
         bool failed = false;
         // This lease's (push's) receive stages, for its VLOG(1) line.
-        SumMax copy, open, h2d;
+        SumMax open, h2d;
         std::atomic<uint64_t> segs{0}, bytes{0};
         Clock::time_point first{};
     };
@@ -1025,11 +1020,10 @@ struct SecurePushService::Receiver {
                             << R.segs.load(std::memory_order_relaxed)
                             << " segments in " << Ms(NsSince(R.first))
                             << " ms since the first commit; sum/max ms: "
-                               "copy-out "
-                            << Ms(R.copy) << ", open " << Ms(R.open)
+                               "open "
+                            << Ms(R.open)
                             << ", h2d " << Ms(R.h2d) << " (node "
                             << svc->numa_node_ << ")";
-                R.copy.Reset();
                 R.open.Reset();
                 R.h2d.Reset();
                 R.segs.store(0, std::memory_order_relaxed);
@@ -1224,10 +1218,6 @@ struct SecurePushService::Receiver {
                             job->ok.store(false);
                         } else {
                             auto& tm = *svc->tm_;
-                            if (t.copy_ns) {
-                                tm.Record(PushStage::kRxCopy, t.copy_ns);
-                                R.copy.Add(t.copy_ns);
-                            }
                             tm.Record(PushStage::kOpen, t.open_ns);
                             R.open.Add(t.open_ns);
                             if (t.h2d_ns) {
@@ -1355,25 +1345,18 @@ struct SecurePushService::Receiver {
     }
 
     struct OpenTiming {
-        uint64_t copy_ns = 0, open_ns = 0, h2d_ns = 0;
+        uint64_t open_ns = 0, h2d_ns = 0;
     };
 
     // `sender` is the name authenticated in the commit's sealed body.
     bool OpenSegment(const SegCommit& s, const std::string& sender,
                      const uint8_t tid[16], uint32_t total, OpenTiming* t) {
-        const uint8_t* slot = slot_ptr(s.slot);
-        const uint8_t* sealed = slot;
-        if (svc->opt_.rx_copy) {
-            // Read the remotely writable slot exactly once into private
-            // memory, so the bytes authenticated are the bytes decrypted.
-            // Sized for a whole slot on first use, so it never regrows.
-            const auto t0 = Clock::now();
-            if (t_private.size() < s.sealed_len)
-                t_private.resize(std::max<size_t>(s.sealed_len, slot_bytes));
-            memcpy(t_private.data(), slot, s.sealed_len);
-            sealed = t_private.data();
-            t->copy_ns = NsSince(t0);
-        }
+        // The slot stays remotely writable while it is opened: the opener
+        // reads the header and tag once into private memory, and the AEAD
+        // backend reads the ciphertext once, through a private per-thread
+        // chunk (kv_crypto.cpp), so the bytes authenticated are the bytes
+        // decrypted without copying the whole segment first.
+        const uint8_t* sealed = slot_ptr(s.slot);
         const std::string aad =
             DataAad(svc->fabric_.local_name, sender, tid, s.index,
                     total, s.dst);

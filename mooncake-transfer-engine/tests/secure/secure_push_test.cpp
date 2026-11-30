@@ -635,7 +635,6 @@ TEST_F(SecurePushTest, StageTimingsCoverEverySegment) {
         EXPECT_EQ(delta(tx0, tx1, s), k) << PushStageName(s);
     EXPECT_EQ(rx1.rx_segments - rx0.rx_segments, k);
     EXPECT_EQ(delta(rx0, rx1, PushStage::kOpen), k);
-    EXPECT_EQ(delta(rx0, rx1, PushStage::kRxCopy), k);  // RX_COPY default on
     for (const PushStats* p : {&tx1, &rx1})
         for (const StageStats& st : p->stage) {
             uint64_t in_buckets = 0;

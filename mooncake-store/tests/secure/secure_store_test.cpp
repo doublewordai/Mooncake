@@ -853,7 +853,9 @@ TEST(SecureStoreBench, Throughput) {
     for (size_t m : sizes_mib) max_bytes = std::max(max_bytes, m << 20);
 
     InProcMaster master;
-    ASSERT_TRUE(master.Start(InProcMasterConfigBuilder().build()));
+    // No HTTP metadata server: secure mode (MC_SECURE_MODE) refuses it.
+    ASSERT_TRUE(master.Start(
+        InProcMasterConfigBuilder().set_http_metadata_port(0).build()));
     std::vector<std::shared_ptr<RealClient>> inners;
     std::vector<std::shared_ptr<PyClient>> clients;
     const std::vector<std::string> hosts{"localhost:17961", "localhost:17962"};

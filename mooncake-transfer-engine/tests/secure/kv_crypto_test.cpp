@@ -5,6 +5,8 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -124,6 +126,84 @@ TEST_P(CryptoTest, GatherSealScatterOpen) {
     joined.insert(joined.end(), b.begin(), b.end());
     joined.insert(joined.end(), c.begin(), c.end());
     EXPECT_EQ(joined, pt);
+}
+
+// Opening goes through a private chunk of 64 KiB (kv_crypto.cpp): pieces on
+// both sides that straddle chunk boundaries, and opening in place (the output
+// is the ciphertext's own memory), must come out right.
+TEST_P(CryptoTest, OpenAcrossPrivateChunksAndInPlace) {
+    auto ring = Ring({9});
+    Error e;
+    auto sealer = Sealer::Create(ring, Purpose::kTransfer, GetParam(), &e);
+    ASSERT_TRUE(sealer) << ToString(e);
+    Opener opener(ring);
+    const size_t n = (1u << 20) + 12345;
+    auto pt = Random(n, 11);
+    auto sealed = SealOne(*sealer, pt, "c");
+    // Scatter into pieces of awkward sizes around the chunk size.
+    std::vector<uint8_t> got(n);
+    std::vector<MutableSpan> outs;
+    size_t off = 0;
+    for (size_t len : {size_t{1}, size_t{65535}, size_t{65537},
+                       size_t{(64u << 10) * 3 + 7}, size_t{4096}}) {
+        outs.push_back({got.data() + off, len});
+        off += len;
+    }
+    outs.push_back({got.data() + off, n - off});
+    ASSERT_EQ(opener.Open({sealed.bytes.data(), sealed.bytes.size()},
+                          Purpose::kTransfer, {"c", 1}, outs.data(),
+                          outs.size()),
+              Error::kOk);
+    EXPECT_EQ(got, pt);
+    // In place: the plaintext overwrites the ciphertext it came from.
+    MutableSpan in_place{sealed.bytes.data() + kHeaderSize, n};
+    ASSERT_EQ(opener.Open({sealed.bytes.data(), sealed.bytes.size()},
+                          Purpose::kTransfer, {"c", 1}, &in_place, 1),
+              Error::kOk);
+    EXPECT_EQ(0, std::memcmp(sealed.bytes.data() + kHeaderSize, pt.data(), n));
+}
+
+// The sealed bytes may lie in memory a fabric peer writes while they are
+// opened. A writer flipping ciphertext back and forth during the open must
+// never get an open to succeed with plaintext other than what was sealed:
+// each byte must be authenticated and decrypted from the same read.
+TEST_P(CryptoTest, ConcurrentWriterNeverYieldsForgedPlaintext) {
+    auto ring = Ring({10});
+    Error e;
+    auto sealer = Sealer::Create(ring, Purpose::kTransfer, GetParam(), &e);
+    ASSERT_TRUE(sealer) << ToString(e);
+    Opener opener(ring);
+    const size_t n = 4u << 20;
+    auto pt = Random(n, 12);
+    auto sealed = SealOne(*sealer, pt, "r");
+    std::vector<uint8_t> shared = sealed.bytes;  // the "remotely writable" copy
+    std::atomic<bool> stop{false};
+    std::thread writer([&] {
+        // Flip a byte in each 4 KiB of ciphertext, then flip it back.
+        volatile uint8_t* p = shared.data() + kHeaderSize;
+        while (!stop.load(std::memory_order_relaxed)) {
+            for (size_t i = 0; i < n; i += 4096) p[i] ^= 0x5a;
+            for (size_t i = 0; i < n; i += 4096) p[i] ^= 0x5a;
+        }
+    });
+    std::vector<uint8_t> got(n);
+    int ok = 0, failed = 0, forged = 0;
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (std::chrono::steady_clock::now() < deadline) {
+        MutableSpan out{got.data(), got.size()};
+        if (opener.Open({shared.data(), shared.size()}, Purpose::kTransfer,
+                        {"r", 1}, &out, 1) == Error::kOk) {
+            ++ok;
+            if (got != pt) ++forged;
+        } else {
+            ++failed;
+        }
+    }
+    stop = true;
+    writer.join();
+    EXPECT_EQ(forged, 0) << ok << " opened, " << failed << " refused";
+    EXPECT_GT(ok + failed, 0);
 }
 
 TEST_P(CryptoTest, EveryTamperedByteFailsAndZeroesOutput) {

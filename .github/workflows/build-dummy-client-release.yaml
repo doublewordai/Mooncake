@@ -4,7 +4,8 @@
 #   - non-CUDA / py3.12 x86_64 wheel, built exactly like PyPI's mooncake-transfer-engine-non-cuda (RDMA included),
 #     for the store image (mooncake_master + mooncake_client);
 #   - ROCm 7.2 x86_64 wheels + overlay tarballs, like PyPI's mooncake-transfer-engine-rocm (AMD MI355X engine images).
-# Version and tag come from .github/dw-dummy-client-release.env. To rebuild from another source (e.g. dw/v0.3.14 after
+# Version and tag come from .github/dw-dummy-client-release.env. The release is gated on a successful
+# dw-fork-ci.yaml run on the source commit (job source-ci). To rebuild from another source (e.g. dw/v0.3.14 after
 # the PR merges) run scripts/dw/rebuild-dummy-client.sh, which merges it into this branch, bumps the env file and
 # pushes. The release job refuses to overwrite an existing tag.
 name: Build dummy-client release (test only)
@@ -38,8 +39,48 @@ jobs:
         [[ "$VERSION" == *+* ]] || { echo "::error::VERSION must carry a local label (+...)"; exit 1; }
         { echo "version=$VERSION"; echo "tag=$TAG"; echo "source_ref=$SOURCE_REF"; } >> "$GITHUB_OUTPUT"
 
-  tests:
-    uses: ./.github/workflows/dw-fork-ci.yaml
+  # The fork's patch tests are not rebuilt here (a cold, cache-less rebuild of
+  # the test targets on this branch outlasted the runner). Instead the release
+  # requires that the code being built is exactly a source commit on which
+  # dw-fork-ci.yaml passed: this branch may differ from it only in build files.
+  source-ci:
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+      actions: read
+    needs: config
+    outputs:
+      source_sha: ${{ steps.gate.outputs.source_sha }}
+      ci_run: ${{ steps.gate.outputs.ci_run }}
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+        persist-credentials: false
+    - id: gate
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        SOURCE_REF: ${{ needs.config.outputs.source_ref }}
+      run: |
+        set -euo pipefail
+        git fetch --quiet origin "+refs/heads/${SOURCE_REF}:refs/remotes/origin/${SOURCE_REF}"
+        src=$(git merge-base HEAD "origin/${SOURCE_REF}")
+        echo "Source commit merged into this build: $src"
+        other=$(git diff --name-only "$src" HEAD | grep -vE '^(\.github/|scripts/dw/)' || true)
+        if [ -n "$other" ]; then
+          echo "::error::This branch differs from the source $src outside build files:"
+          echo "$other"
+          exit 1
+        fi
+        run=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/dw-fork-ci.yaml/runs?head_sha=${src}&status=success&per_page=1" \
+                --jq '.workflow_runs[0].html_url // empty')
+        if [ -z "$run" ]; then
+          echo "::error::No successful dw-fork-ci.yaml run for $src; run it first (it runs on PRs into dw/** and pushes to dw/v*)"
+          exit 1
+        fi
+        echo "Patch tests passed on $src: $run"
+        { echo "source_sha=$src"; echo "ci_run=$run"; } >> "$GITHUB_OUTPUT"
 
   wheel-cuda13:
     needs: config
@@ -168,7 +209,7 @@ jobs:
         path: mooncake-wheel/dist-rocm-py${{ steps.pytag.outputs.tag }}/*.whl
 
   release:
-    needs: [config, tests, wheel-cuda13, wheel-non-cuda, wheel-rocm]
+    needs: [config, source-ci, wheel-cuda13, wheel-non-cuda, wheel-rocm]
     runs-on: ubuntu-22.04
     permissions:
       contents: write
@@ -177,6 +218,8 @@ jobs:
       VERSION: ${{ needs.config.outputs.version }}
       TAG: ${{ needs.config.outputs.tag }}
       SOURCE_REF: ${{ needs.config.outputs.source_ref }}
+      SOURCE_SHA: ${{ needs.source-ci.outputs.source_sha }}
+      SOURCE_CI_RUN: ${{ needs.source-ci.outputs.ci_run }}
     steps:
     - uses: actions/download-artifact@v4
       with:
@@ -219,7 +262,7 @@ jobs:
           echo "Dummy-client build of doublewordai/Mooncake: a filesystem Unix socket for dummy-client IPC (\`--ipc_socket_path\`, \`MOONCAKE_IPC_SOCKET_PATH\`), re-registration after a fast real-client restart (#3), and the TCP GPU-copy fix (#4). Based on v0.3.14."
           echo
           echo "- Version: \`$VERSION\`"
-          echo "- Source: \`$SOURCE_REF\`; built by Actions run [$GITHUB_RUN_ID]($run_url) from \`$GITHUB_REF_NAME\` at \`$GITHUB_SHA\` (the source plus the test-only build workflow). The same run passed the fork's patch tests (\`dw-fork-ci.yaml\`)."
+          echo "- Source: \`$SOURCE_REF\`; built by Actions run [$GITHUB_RUN_ID]($run_url) from \`$GITHUB_REF_NAME\` at \`$GITHUB_SHA\` (the source \`$SOURCE_SHA\` plus the test-only build workflow). The fork's patch tests (\`dw-fork-ci.yaml\`) passed on \`$SOURCE_SHA\`: $SOURCE_CI_RUN."
           echo
           echo "Assets:"
           echo "- \`mooncake_transfer_engine_cuda13-*.whl\` and \`mooncake-*-cuda13-x86_64.tar.gz\`: NVIDIA engine images. The tarball unpacks into site-packages over \`mooncake-transfer-engine-cuda13\` **0.3.14** (the model layer's \`MOONCAKE_CLIENT\`)."

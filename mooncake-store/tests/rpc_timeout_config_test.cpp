@@ -104,6 +104,31 @@ TEST_F(RpcTimeoutConfigTest, EachConstructionReadsCurrentEnvironment) {
     EXPECT_EQ(original.connect_timeout, std::chrono::milliseconds(1000));
 }
 
+// The fork's retry overrides take plain counts only: a typo must not read as
+// 0 and turn retries off.
+TEST(RpcRetryConfigTest, RetryOverridesRejectWhatIsNotACount) {
+    for (const char* name :
+         {"MC_RPC_CONNECT_RETRIES", "MC_RPC_RECONNECT_WAIT_MS"}) {
+        SCOPED_TRACE(name);
+        for (const char* bad : {"", "abc", "-1", "3x", " 3", "0x10", "1.5",
+                                "99999999999999999999"}) {
+            SCOPED_TRACE(bad);
+            ASSERT_EQ(setenv(name, bad, 1), 0);
+            const auto config = RpcTimeoutConfig::FromEnvironment();
+            EXPECT_FALSE(config.connect_retries.has_value());
+            EXPECT_FALSE(config.reconnect_wait.has_value());
+        }
+        ASSERT_EQ(unsetenv(name), 0);
+    }
+    ASSERT_EQ(setenv("MC_RPC_CONNECT_RETRIES", "0", 1), 0);
+    ASSERT_EQ(setenv("MC_RPC_RECONNECT_WAIT_MS", "250", 1), 0);
+    const auto config = RpcTimeoutConfig::FromEnvironment();
+    EXPECT_EQ(config.connect_retries, 0u);
+    EXPECT_EQ(config.reconnect_wait, std::chrono::milliseconds(250));
+    ASSERT_EQ(unsetenv("MC_RPC_CONNECT_RETRIES"), 0);
+    ASSERT_EQ(unsetenv("MC_RPC_RECONNECT_WAIT_MS"), 0);
+}
+
 // A store client whose leader has gone keeps calling the old address until the
 // HA monitor moves it. With the pool's default schedule each such call spends
 // four connect attempts a second apart before failing; the overrides bound it

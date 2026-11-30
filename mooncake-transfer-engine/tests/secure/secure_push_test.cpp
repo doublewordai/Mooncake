@@ -30,6 +30,7 @@
 #include <cuda_runtime.h>
 #endif
 
+#include "config.h"
 #include "control_auth.h"
 #include "handshake_auth.h"
 #include "secure/device_copy.h"
@@ -516,6 +517,12 @@ TEST_F(SecurePushTest, UnauthenticatedCommitIsRefused) {
 // bound to the boot id it draws at start.
 TEST_F(SecurePushTest, RequestFromBeforeAReceiverRestartIsRefused) {
     const int port = 17314;
+    // In P2PHANDSHAKE mode an engine draws its handshake port from
+    // [rpc_min_port, rpc_max_port]; the restart below pins it to the first
+    // run's, so the restarted receiver has the same segment name (otherwise
+    // the name binding alone would refuse the replay).
+    auto& cfg = globalConfig();
+    const int saved_min = cfg.rpc_min_port, saved_max = cfg.rpc_max_port;
     auto start = [&](Node& n) {
         n.engine = std::make_unique<TransferEngine>(false);
         ASSERT_EQ(n.engine->init("P2PHANDSHAKE",
@@ -541,10 +548,33 @@ TEST_F(SecurePushTest, RequestFromBeforeAReceiverRestartIsRefused) {
     }
     ASSERT_EQ(frames.size(), 2u);  // RESERVE, COMMIT
     const std::string old_boot = d.xport->push_service()->boot_id();
+    const std::string name = d.engine->getLocalIpAndPort();
     // The receiver restarts under the same name.
     d.xport = nullptr;
     d.engine.reset();
-    ASSERT_NO_FATAL_FAILURE(start(d));
+    const int name_port = std::stoi(name.substr(name.rfind(':') + 1));
+    cfg.rpc_min_port = cfg.rpc_max_port = name_port;
+    // The port is in TIME_WAIT from the first run's handshake connections
+    // (the engine binds without SO_REUSEADDR), as a restarted decode's would
+    // be: retry until it frees, as a restarting process would.
+    for (int i = 0; i < 60; ++i) {
+        d.engine = std::make_unique<TransferEngine>(false);
+        if (d.engine->init("P2PHANDSHAKE", "127.0.0.1:" + std::to_string(port),
+                           "127.0.0.1", port) == 0) {
+            // The data transport draws its own port from the range too.
+            cfg.rpc_min_port = saved_min;
+            cfg.rpc_max_port = saved_max;
+            d.xport = dynamic_cast<SecureTransport*>(
+                d.engine->installTransport("tcp", nullptr));
+            break;
+        }
+        d.engine.reset();
+        std::this_thread::sleep_for(std::chrono::seconds(2));
+    }
+    cfg.rpc_min_port = saved_min;
+    cfg.rpc_max_port = saved_max;
+    ASSERT_NE(d.xport, nullptr);
+    ASSERT_EQ(d.engine->getLocalIpAndPort(), name);
     auto* rx = d.xport->push_service();
     Buf landing(d, 1 << 16, 0);  // turns the receiver on, as a decode does
     ASSERT_EQ(rx->EnableReceiver(landing.data()), 0);

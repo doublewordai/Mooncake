@@ -245,7 +245,9 @@ key and segment queries, `remove_all`, drain jobs, tenant quotas) is not
 authenticated, so in secure mode it binds to loopback only, in the master, the
 HA supervisor and the embedded master alike; `MC_SECURE_ADMIN_BIND` names
 another address. The store client's HTTP server (health, metrics) is bound
-the same way. Reach them from inside the pod (`kubectl exec`, or a process
+the same way, so a kubelet `httpGet` probe against it (which connects to the
+pod IP) fails in secure mode: probe with an `exec` command from inside the
+pod, or set `MC_SECURE_ADMIN_BIND`. Reach them from inside the pod (`kubectl exec`, or a process
 beside the master) or with `kubectl port-forward`, which needs no sidecar
 ([`mooncake-store/src/secure/rpc_auth.h`](../../../mooncake-store/src/secure/rpc_auth.h)).
 
@@ -267,6 +269,18 @@ off the fabric and refuses unauthenticated *requests*. What it does not
   index (wrong locations and sizes, i.e. misses and failed opens; not
   plaintext disclosure). The handshake's responses are tagged like its
   requests.
+- **A forged "not found" can reset the store.** Because `Stat` answers are
+  not authenticated, an on-path attacker who answers "not found" for every
+  holder of the latest and fallback snapshots, for the whole reset grace
+  period (`MOONCAKE_SNAPSHOT_PEER_RESET_GRACE_S`) while no leader is serving
+  or warming up, makes a seat reset the cluster to empty (the OpLog,
+  durable prefix, floor and snapshot pointers are deleted). The store is a
+  cache, so this costs misses, not data; it is a denial of service.
+- **Clients that dial a host name bind their RPC tags to `*:<port>`.** Such
+  a tag is accepted by every server listening on that port that shares the
+  key (within the skew window, once), so it can be replayed to another
+  master or seat on the same port. Dial masters and seats by IP (our
+  deployment does) to bind tags to one server.
 - **The handshake hands out rkeys.** A peer that holds the key receives our
   segment descriptors, rkeys included, and with them fabric access to our
   registered memory; that memory holds only ciphertext, and nothing is

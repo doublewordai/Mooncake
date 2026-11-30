@@ -179,12 +179,14 @@ TEST_P(CryptoTest, ConcurrentWriterNeverYieldsForgedPlaintext) {
     std::vector<uint8_t> shared = sealed.bytes;  // the "remotely writable" copy
     std::atomic<bool> stop{false};
     std::thread writer([&] {
-        // Flip a byte in each 4 KiB of ciphertext, then flip it back.
-        volatile uint8_t* p = shared.data() + kHeaderSize;
-        while (!stop.load(std::memory_order_relaxed)) {
-            for (size_t i = 0; i < n; i += 4096) p[i] ^= 0x5a;
-            for (size_t i = 0; i < n; i += 4096) p[i] ^= 0x5a;
-        }
+        // One ciphertext byte toggled as fast as possible: an open that
+        // reads each byte once sees one value or the other (clean, or
+        // refused); one that reads it twice (authenticate, then decrypt) can
+        // accept a value it did not authenticate. Without the private chunk,
+        // OpenSSL 3.0's ChaCha20-Poly1305 on aarch64 is forged in about a
+        // quarter of opens this way.
+        volatile uint8_t* p = shared.data() + kHeaderSize + n / 2 + 77;
+        while (!stop.load(std::memory_order_relaxed)) *p ^= 0x5a;
     });
     std::vector<uint8_t> got(n);
     int ok = 0, failed = 0, forged = 0;

@@ -38,9 +38,15 @@
 //   only after the ACK of the segment that last held it.
 //
 // Every control message is sealed with Purpose::kControl under the shared
-// key: requests bind the receiver's segment name, replies bind the request's
-// header (so a reply cannot be replayed onto another request), and the
-// receiver refuses a request whose (key id, salt, counter) it has seen. Data
+// key: requests bind the receiver's segment name and its boot id (drawn when
+// the receiver starts and advertised with its endpoint, so a request captured
+// before a restart does not open in the restarted receiver), replies bind the
+// request's header (so a reply cannot be replayed onto another request), and
+// the receiver refuses a request whose (key id, salt, counter) it has seen.
+// A sender seals its requests to each receiver with a sealer of its own for
+// that receiver, so the receiver's replay window sees them numbered densely.
+// Opening reads a slot's ciphertext once, through a private per-thread chunk
+// (kv_crypto.cpp), while the slot stays remotely writable. Data
 // segments are sealed with Purpose::kTransfer and bind sender, receiver, a
 // fresh random transfer id, the segment index and its destination list, so a
 // segment cannot be committed to other destinations, another transfer or
@@ -313,6 +319,8 @@ class SecurePushService {
     PushTestHooks& test_hooks() { return hooks_; }
     std::string control_host() const;
     int control_port() const;
+    // The receiver's boot id (handshake_auth.h), for tests forging requests.
+    std::string boot_id() const;
     // Sends one raw frame to a control endpoint and returns the raw reply
     // frame (empty if the peer closed the connection or timed out).
     static std::string SendRawFrameForTesting(const std::string& host, int port,

@@ -26,7 +26,34 @@ constexpr char kP2dMember[] = "mc_secure_p2d";
 struct Endpoint {
     std::string host;
     int port = 0;
+    std::string boot;  // kP2dBootSize bytes
 };
+
+std::string Hex(const std::string &bytes) {
+    static const char digits[] = "0123456789abcdef";
+    std::string out;
+    for (unsigned char c : bytes) {
+        out.push_back(digits[c >> 4]);
+        out.push_back(digits[c & 15]);
+    }
+    return out;
+}
+
+bool Unhex(const std::string &hex, std::string *bytes) {
+    if (hex.size() % 2) return false;
+    auto nibble = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        return -1;
+    };
+    bytes->clear();
+    for (size_t i = 0; i < hex.size(); i += 2) {
+        const int hi = nibble(hex[i]), lo = nibble(hex[i + 1]);
+        if (hi < 0 || lo < 0) return false;
+        bytes->push_back(static_cast<char>(hi << 4 | lo));
+    }
+    return true;
+}
 
 std::mutex g_p2d_mu;
 std::map<std::string, Endpoint> g_p2d_local;  // advertised by this process
@@ -61,6 +88,7 @@ std::string AddP2dEndpoint(const std::string &str) {
     Json::Value v(Json::objectValue);
     v["host"] = ep.host;
     v["port"] = ep.port;
+    v["boot"] = Hex(ep.boot);
     root[kP2dMember] = v;
     return Json::FastWriter{}.write(root);
 }
@@ -80,16 +108,23 @@ void RecordP2dEndpoint(const std::string &str) {
     const std::string host = v["host"].asString();
     if (port <= 0 || port > 65535 || host.empty() || host.size() > 255)
         return;
+    std::string boot;
+    if (!v.isMember("boot") || !v["boot"].isString() ||
+        !Unhex(v["boot"].asString(), &boot) || boot.size() != kP2dBootSize) {
+        LOG(WARNING) << "secure push: ignoring an endpoint for "
+                     << root["name"].asString() << " without a boot id";
+        return;
+    }
     std::lock_guard<std::mutex> lock(g_p2d_mu);
-    g_p2d_peers[root["name"].asString()] = {host, port};
+    g_p2d_peers[root["name"].asString()] = {host, port, std::move(boot)};
 }
 
 }  // namespace
 
 void AdvertiseP2dEndpoint(const std::string &segment, const std::string &host,
-                          int port) {
+                          int port, const std::string &boot) {
     std::lock_guard<std::mutex> lock(g_p2d_mu);
-    g_p2d_local[segment] = {host, port};
+    g_p2d_local[segment] = {host, port, boot};
 }
 
 void WithdrawP2dEndpoint(const std::string &segment) {
@@ -98,12 +133,13 @@ void WithdrawP2dEndpoint(const std::string &segment) {
 }
 
 bool LookupP2dEndpoint(const std::string &segment, std::string *host,
-                       int *port) {
+                       int *port, std::string *boot) {
     std::lock_guard<std::mutex> lock(g_p2d_mu);
     auto it = g_p2d_peers.find(segment);
     if (it == g_p2d_peers.end()) return false;
     *host = it->second.host;
     *port = it->second.port;
+    if (boot) *boot = it->second.boot;
     return true;
 }
 

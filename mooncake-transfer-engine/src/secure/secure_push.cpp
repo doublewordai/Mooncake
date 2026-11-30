@@ -224,10 +224,12 @@ std::string DataAad(const std::string& receiver, const std::string& sender,
     return std::move(w.str());
 }
 
-// Seals a control message into a frame (the sealed bytes).
+// Seals a control message into a frame (the sealed bytes), with `own` if
+// given (a sender's per-receiver sealer), else the process's.
 bool SealControl(const std::string& body, const std::string& aad,
-                 std::string* frame) {
-    auto& sealer = SecureContext::Global().sealer(Purpose::kControl);
+                 std::string* frame, Sealer* own = nullptr) {
+    auto& sealer =
+        own ? *own : SecureContext::Global().sealer(Purpose::kControl);
     frame->resize(SealedSize(body.size()));
     ConstSpan pt{body.data(), body.size()};
     size_t n = 0;
@@ -704,6 +706,8 @@ struct SecurePushService::Receiver {
     std::thread accept_thread;
     std::unique_ptr<CryptoPool> open_pool;
     ReplayGuard replay;
+    // Drawn at start; advertised with the endpoint (handshake_auth.h).
+    std::string boot;
 
     std::mutex slots_mu;
     std::vector<uint64_t> slot_lease;  // 0: free
@@ -1053,7 +1057,10 @@ struct SecurePushService::Receiver {
         // most one per slot it holds.
         const size_t max_outstanding = std::max<uint32_t>(1, nslots);
         std::string frame, body;
-        const std::string req_aad = Aad(kAadReq, svc->fabric_.local_name);
+        // Bound to this receiver's boot id: a request sealed for an earlier
+        // run of this receiver (same name) does not open here.
+        const std::string req_aad = Aad(kAadReq, svc->fabric_.local_name,
+                                        boot.data(), boot.size());
         const auto handshake_deadline =
             c->accepted + std::chrono::milliseconds(o.handshake_timeout_ms);
         auto push_ready = [&](const std::string& header, std::string reply,
@@ -1432,6 +1439,13 @@ struct SecurePushService::Peer {
     std::string name;
     std::string host;
     int port = 0;
+    // The receiver's boot id (handshake_auth.h): every request is bound to it.
+    std::string boot;
+    // This sender's control sealer for this receiver alone: the receiver's
+    // replay window (ReplayGuard, per sealer salt) then sees this sender's
+    // requests to it numbered densely, not interleaved with those to other
+    // receivers, whose gaps could push a slightly late request out of it.
+    std::unique_ptr<Sealer> sealer;
     uint64_t rx_base = 0;
     uint64_t slot_bytes = 0;
     uint32_t nslots = 0;
@@ -1560,6 +1574,11 @@ std::string SecurePushService::control_host() const {
     return rx_ ? rx_->host : std::string();
 }
 
+std::string SecurePushService::boot_id() const {
+    std::lock_guard<std::mutex> lock(const_cast<std::mutex&>(mu_));
+    return rx_ ? rx_->boot : std::string();
+}
+
 int SecurePushService::control_port() const {
     std::lock_guard<std::mutex> lock(const_cast<std::mutex&>(mu_));
     return rx_ ? rx_->port : 0;
@@ -1632,7 +1651,15 @@ int SecurePushService::EnableReceiver(const void* near) {
     // Advertised before the staging shows up in a descriptor a sender could
     // fetch; connections wait in the listen backlog until the accept thread
     // starts.
-    AdvertiseP2dEndpoint(fabric_.local_name, rx->host, rx->port);
+    rx->boot.resize(kP2dBootSize);
+    if (RAND_bytes(reinterpret_cast<unsigned char*>(rx->boot.data()),
+                   static_cast<int>(rx->boot.size())) != 1) {
+        LOG(ERROR) << "secure push: cannot draw a boot id";
+        munmap(base, rx->bytes);
+        rx->base = nullptr;
+        return -1;
+    }
+    AdvertiseP2dEndpoint(fabric_.local_name, rx->host, rx->port, rx->boot);
     if (fabric_.register_ciphertext(base, rx->bytes, numa_node_) != 0) {
         WithdrawP2dEndpoint(fabric_.local_name);
         LOG(ERROR) << "secure push: cannot register receive staging";
@@ -1683,7 +1710,8 @@ std::shared_ptr<SecurePushService::Peer> SecurePushService::Discover(
     auto peer = std::make_shared<Peer>();
     peer->name = desc->name;
     peer->idle_ms = std::max(1, opt_.idle_timeout_ms / 2);
-    if (!LookupP2dEndpoint(desc->name, &peer->host, &peer->port)) {
+    if (!LookupP2dEndpoint(desc->name, &peer->host, &peer->port,
+                           &peer->boot)) {
         if (force)
             LOG(ERROR) << "secure push: no secure receiver found on segment "
                        << desc->name
@@ -1702,7 +1730,22 @@ std::shared_ptr<SecurePushService::Peer> SecurePushService::Discover(
     w.Str(fabric_.local_name);
     std::string frame, reply, body;
     SealedInfo info;
-    bool ok = SealControl(w.str(), Aad(kAadReq, desc->name), &frame) &&
+    {
+        auto& ctx = SecureContext::Global();
+        Error e = Error::kOk;
+        peer->sealer = Sealer::Create(ctx.keys(), Purpose::kControl,
+                                      ctx.config().algorithm, &e);
+        if (!peer->sealer) {
+            LOG(ERROR) << "secure push: no control sealer for " << desc->name
+                       << ": " << ToString(e);
+            ::close(fd);
+            return nullptr;
+        }
+    }
+    bool ok = SealControl(w.str(),
+                          Aad(kAadReq, desc->name, peer->boot.data(),
+                              peer->boot.size()),
+                          &frame, peer->sealer.get()) &&
               SendFrame(fd, frame) && RecvFrame(fd, &reply) &&
               OpenControl(reply,
                           Aad(kAadResp, desc->name, frame.data(), kHeaderSize),
@@ -2042,7 +2085,11 @@ bool SecurePushService::RunJob(Job& job) {
     std::deque<std::string> pending;
     auto send = [&](const std::string& body) {
         std::string frame;
-        if (!SealControl(body, Aad(kAadReq, peer->name), &frame)) return false;
+        if (!SealControl(body,
+                         Aad(kAadReq, peer->name, peer->boot.data(),
+                             peer->boot.size()),
+                         &frame, peer->sealer.get()))
+            return false;
         if (hooks_.on_frame_sent) hooks_.on_frame_sent(frame);
         pending.push_back(frame.substr(0, kHeaderSize));
         return SendFrame(fd, frame);

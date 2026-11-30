@@ -66,11 +66,12 @@ std::vector<uint8_t> Random(size_t n, uint32_t seed) {
 
 // The control-message AAD, as the service builds it (label, NUL, then the
 // length-prefixed receiver name).
-std::string RequestAad(const std::string& receiver) {
+// What a request to `receiver`, whose boot id is `boot`, is sealed under.
+std::string RequestAad(const std::string& receiver, const std::string& boot) {
     std::string a("mcp2d-req-v1", sizeof("mcp2d-req-v1"));
     uint32_t n = static_cast<uint32_t>(receiver.size());
     for (int i = 0; i < 4; ++i) a.push_back(static_cast<char>(n >> (8 * i)));
-    return a + receiver;
+    return a + receiver + boot;
 }
 
 class SecurePushTest : public ::testing::Test {
@@ -289,13 +290,13 @@ int MsUntilClosed(int fd, int timeout_ms) {
 }
 
 // A sealed HELLO for `receiver`, framed as on the wire.
-std::string HelloFrame(const std::string& receiver) {
+std::string HelloFrame(const std::string& receiver, const std::string& boot) {
     std::string body(1, '\x03');
     const std::string sender = "test-sender";
     uint32_t n = static_cast<uint32_t>(sender.size());
     for (int i = 0; i < 4; ++i) body.push_back(static_cast<char>(n >> (8 * i)));
     body += sender;
-    const std::string aad = RequestAad(receiver);
+    const std::string aad = RequestAad(receiver, boot);
     std::string sealed(SealedSize(body.size()), '\0');
     ConstSpan pt{body.data(), body.size()};
     EXPECT_EQ(SecureContext::Global()
@@ -435,7 +436,9 @@ TEST_F(SecurePushTest, UnauthenticatedCommitIsRefused) {
     // The genuine commit body, for forging variants of it.
     std::string body(frames[1].size() - kOverhead, '\0');
     MutableSpan out{body.data(), body.size()};
-    const std::string aad = RequestAad(B().engine->getLocalIpAndPort());
+    auto* rx = B().xport->push_service();
+    const std::string aad =
+        RequestAad(B().engine->getLocalIpAndPort(), rx->boot_id());
     ASSERT_EQ(SecureContext::Global().opener().Open(
                   {frames[1].data(), frames[1].size()}, Purpose::kControl,
                   {aad.data(), aad.size()}, &out, 1),
@@ -475,7 +478,7 @@ TEST_F(SecurePushTest, UnauthenticatedCommitIsRefused) {
     }
     // 5. The right key and purpose, bound to another receiver.
     {
-        const std::string other = RequestAad("127.0.0.1:1");
+        const std::string other = RequestAad("127.0.0.1:1", rx->boot_id());
         std::string f(SealedSize(body.size()), '\0');
         ConstSpan pt{body.data(), body.size()};
         ASSERT_EQ(SecureContext::Global()
@@ -485,7 +488,20 @@ TEST_F(SecurePushTest, UnauthenticatedCommitIsRefused) {
                   Error::kOk);
         forged.push_back(f);
     }
-    auto* rx = B().xport->push_service();
+    // 6. Bound to this receiver's name but another boot id: a request
+    // captured before the receiver restarted.
+    {
+        const std::string earlier = RequestAad(
+            B().engine->getLocalIpAndPort(), std::string(kP2dBootSize, '\x01'));
+        std::string f(SealedSize(body.size()), '\0');
+        ConstSpan pt{body.data(), body.size()};
+        ASSERT_EQ(SecureContext::Global()
+                      .sealer(Purpose::kControl)
+                      .Seal(&pt, 1, {earlier.data(), earlier.size()},
+                            {f.data(), f.size()}, nullptr),
+                  Error::kOk);
+        forged.push_back(f);
+    }
     const auto rejected = rx->rejected_requests();
     for (auto& f : forged)
         EXPECT_TRUE(SecurePushService::SendRawFrameForTesting(
@@ -979,7 +995,7 @@ TEST_F(SecurePushTest, UnauthenticatedAndIdleConnectionsAreClosed) {
         }
     });
     // HELLO authenticates; the reply comes back.
-    ASSERT_TRUE(SendRaw(authed, HelloFrame(f.local_name)));
+    ASSERT_TRUE(SendRaw(authed, HelloFrame(f.local_name, svc.boot_id())));
     uint32_t rlen = 0;
     ASSERT_EQ(::recv(authed, &rlen, 4, MSG_WAITALL), 4);
     std::string reply(ntohl(rlen), '\0');

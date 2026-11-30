@@ -179,7 +179,8 @@ TEST_F(HandshakeAuthTest, P2dEndpointTravelsOnlyInAuthenticatedMetadata) {
     static int run = 0;
     ++run;
     const std::string name = "10.0.0.1:" + std::to_string(1000 + run);
-    AdvertiseP2dEndpoint(name, "10.0.0.1", 18555);
+    const std::string boot(kP2dBootSize, '\x5a');
+    AdvertiseP2dEndpoint(name, "10.0.0.1", 18555, boot);
     auto wire =
         Frame(HandShakeRequestType::Metadata, "{\"name\":\"" + name + "\"}");
     // Another descriptor, or another message type, carries nothing.
@@ -195,9 +196,21 @@ TEST_F(HandshakeAuthTest, P2dEndpointTravelsOnlyInAuthenticatedMetadata) {
     EXPECT_FALSE(LookupP2dEndpoint(name, &host, &port));
     auto [type, body] = ReadFrom(wire);
     EXPECT_EQ(type, HandShakeRequestType::Metadata);
-    ASSERT_TRUE(LookupP2dEndpoint(name, &host, &port));
+    std::string got_boot;
+    ASSERT_TRUE(LookupP2dEndpoint(name, &host, &port, &got_boot));
     EXPECT_EQ(host, "10.0.0.1");
     EXPECT_EQ(port, 18555);
+    EXPECT_EQ(got_boot, boot);
+
+    // An endpoint without a boot id (an older build) is not recorded:
+    // requests to it could not be bound to the receiver's boot.
+    const std::string bootless_name = "10.0.0.3:" + std::to_string(1000 + run);
+    auto bootless = Frame(HandShakeRequestType::Metadata,
+                          "{\"name\":\"" + bootless_name +
+                              "\",\"mc_secure_p2d\":{\"host\":\"10.0.0.3\","
+                              "\"port\":1}}");
+    EXPECT_EQ(ReadFrom(bootless).first, HandShakeRequestType::Metadata);
+    EXPECT_FALSE(LookupP2dEndpoint(bootless_name, &host, &port));
 
     // Refused: an endpoint in an untagged message or one tagged under
     // another key is never recorded.

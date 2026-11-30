@@ -30,16 +30,21 @@ std::pair<HandShakeRequestType, std::string> ReadAuthenticatedHandshake(
 // Secure push endpoints (secure_push.h). A receiver advertises its control
 // endpoint under its segment name; every Metadata message this process sends
 // whose descriptor carries that name gains a "mc_secure_p2d" member
-// ({"host", "port"}), covered by the message's tag. Every authenticated
-// Metadata message received records the endpoint it carries, so a sender
-// finds a receiver's endpoint after fetching its descriptor, without reading
-// fabric-writable memory. Only installed hooks carry endpoints: secure mode
-// installs them with the data path.
+// ({"host", "port", "boot"}), covered by the message's tag. Every
+// authenticated Metadata message received records the endpoint it carries,
+// so a sender finds a receiver's endpoint after fetching its descriptor,
+// without reading fabric-writable memory. `boot` (kP2dBootSize random bytes,
+// hex on the wire) is drawn by the receiver when it starts; senders bind
+// their control requests to it, so a request captured before the receiver
+// restarted cannot be replayed to the restarted one. An endpoint without a
+// valid boot id is not recorded. Only installed hooks carry endpoints: secure
+// mode installs them with the data path.
+constexpr size_t kP2dBootSize = 16;
 void AdvertiseP2dEndpoint(const std::string &segment, const std::string &host,
-                          int port);
+                          int port, const std::string &boot);
 void WithdrawP2dEndpoint(const std::string &segment);
 bool LookupP2dEndpoint(const std::string &segment, std::string *host,
-                       int *port);
+                       int *port, std::string *boot = nullptr);
 
 // Called first thing in TransferMetadata's constructor. In secure mode it
 // installs the framing hook (once) and refuses any metadata mode but

@@ -48,23 +48,28 @@ TEST_F(RpcTimeoutConfigTest, UnsetVariablesLeaveOverridesAbsent) {
     EXPECT_FALSE(config.connect_timeout.has_value());
 }
 
-TEST_F(RpcTimeoutConfigTest, PreservesLegacyConversionForEachVariable) {
+// Whole milliseconds only (negative disables the request timer); anything
+// else leaves the override unset instead of atoll's 0 or numeric prefix.
+TEST_F(RpcTimeoutConfigTest, StrictConversionForEachVariable) {
     struct Case {
         const char* value;
-        int64_t expected;
+        std::optional<int64_t> expected;
     };
     const Case cases[] = {
-        {"", 0},
-        {"garbage", 0},
+        {"", std::nullopt},
+        {"garbage", std::nullopt},
         {"0", 0},
         {"1500", 1500},
         {"-1", -1},
-        {" +42 ", 42},
-        {" \t", 0},
-        {"1500ms", 1500},
-        {"0x10", 0},
+        {" +42 ", std::nullopt},
+        {" \t", std::nullopt},
+        {"1500ms", std::nullopt},
+        {"1s", std::nullopt},
+        {"0x10", std::nullopt},
+        {"-", std::nullopt},
         {"9223372036854775807", std::numeric_limits<int64_t>::max()},
         {"-9223372036854775808", std::numeric_limits<int64_t>::min()},
+        {"99999999999999999999", std::nullopt},
     };
     for (int i = 0; i < 2; ++i) {
         SCOPED_TRACE(names_[i]);
@@ -76,8 +81,12 @@ TEST_F(RpcTimeoutConfigTest, PreservesLegacyConversionForEachVariable) {
                 i == 0 ? config.request_timeout : config.connect_timeout;
             const auto& other =
                 i == 0 ? config.connect_timeout : config.request_timeout;
-            ASSERT_TRUE(selected.has_value());
-            EXPECT_EQ(*selected, std::chrono::milliseconds(entry.expected));
+            if (entry.expected) {
+                ASSERT_TRUE(selected.has_value());
+                EXPECT_EQ(*selected, std::chrono::milliseconds(*entry.expected));
+            } else {
+                EXPECT_FALSE(selected.has_value());
+            }
             EXPECT_FALSE(other.has_value());
         }
         ASSERT_EQ(unsetenv(names_[i]), 0);

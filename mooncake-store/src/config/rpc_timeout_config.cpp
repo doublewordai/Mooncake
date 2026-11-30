@@ -2,6 +2,7 @@
 
 #include <glog/logging.h>
 
+#include <cerrno>
 #include <cstdint>
 #include <cstdlib>
 #include <optional>
@@ -25,24 +26,48 @@ std::optional<uint64_t> ParseCount(const std::string& text, uint64_t max) {
     return value;
 }
 
+// An optional '-', then decimal digits, within int64.
+std::optional<int64_t> ParseMillis(const std::string& text) {
+    if (text.empty() || text.size() > 20) return std::nullopt;
+    size_t i = text[0] == '-' ? 1 : 0;
+    if (i == text.size()) return std::nullopt;
+    for (size_t j = i; j < text.size(); ++j)
+        if (text[j] < '0' || text[j] > '9') return std::nullopt;
+    errno = 0;
+    char* end = nullptr;
+    const long long v = std::strtoll(text.c_str(), &end, 10);
+    if (errno != 0 || *end != '\0') return std::nullopt;
+    return static_cast<int64_t>(v);
+}
+
 }  // namespace
 
 RpcTimeoutConfig RpcTimeoutConfig::FromEnvironment() {
     RpcTimeoutConfig config;
     using Variables = RpcTimeoutEnvironmentVariables;
+    // Whole milliseconds (negative: no per-request timer). Anything else is
+    // logged and ignored, leaving the caller's default, rather than read by
+    // atoll as 0 or a numeric prefix ("1s" was 1 ms).
     if (const auto value = Environ::Read(Variables::MC_RPC_TIMEOUT_MS)) {
-        config.request_timeout =
-            std::chrono::milliseconds{std::atoll(value->c_str())};
+        if (const auto ms = ParseMillis(*value)) {
+            config.request_timeout = std::chrono::milliseconds{*ms};
+        } else {
+            LOG(ERROR) << "MC_RPC_TIMEOUT_MS='" << *value
+                       << "' is not a whole number of milliseconds; ignored";
+        }
     }
     if (const auto value =
             Environ::Read(Variables::MC_RPC_CONNECT_TIMEOUT_MS)) {
-        config.connect_timeout =
-            std::chrono::milliseconds{std::atoll(value->c_str())};
+        if (const auto ms = ParseMillis(*value)) {
+            config.connect_timeout = std::chrono::milliseconds{*ms};
+        } else {
+            LOG(ERROR) << "MC_RPC_CONNECT_TIMEOUT_MS='" << *value
+                       << "' is not a whole number of milliseconds; ignored";
+        }
     }
-    // These two are this fork's: unlike the timeouts above they have no
-    // legacy parsing to keep, so a value that is not a plain non-negative
-    // count is rejected (logged, override left unset) rather than read as 0,
-    // which would quietly turn retries off.
+    // A value that is not a plain non-negative count is rejected (logged,
+    // override left unset) rather than read as 0, which would quietly turn
+    // retries off.
     if (const auto value = Environ::Read(Variables::MC_RPC_CONNECT_RETRIES)) {
         if (const auto retries = ParseCount(*value, UINT32_MAX)) {
             config.connect_retries = static_cast<uint32_t>(*retries);

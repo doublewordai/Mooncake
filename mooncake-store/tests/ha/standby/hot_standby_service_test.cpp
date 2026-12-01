@@ -171,6 +171,15 @@ class FakeHaKvBackend : public HaKvBackend {
         std::lock_guard<std::mutex> lock(mutex_);
         get_error_ = err;
     }
+    // Every key gone, as when an etcd is replaced by an empty one.
+    void Wipe() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        values_.clear();
+    }
+    void Erase(const std::string& key) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        values_.erase(key);
+    }
     void SetRangeError(ErrorCode err) {
         std::lock_guard<std::mutex> lock(mutex_);
         range_error_ = err;
@@ -947,6 +956,53 @@ TEST_F(PromotionCatchUpTest, MissingDurablePrefixPromotesAtSequenceZero) {
     StandbySnapshot out;
     ASSERT_EQ(ErrorCode::OK, service_->PromoteAndExportSnapshot(out));
     EXPECT_EQ(0u, out.oplog_sequence_id);
+}
+
+// The HA etcd was replaced by an empty one under a standby that had applied
+// OpLog batches: nothing in the backend can ever bring a candidate to its
+// cursor, so it promotes with an empty index (as a reset does) instead of
+// failing every term and leaving the cluster leaderless.
+TEST_F(PromotionCatchUpTest, OpLogGoneFromBackendPromotesEmpty) {
+    ASSERT_EQ(ErrorCode::OK,
+              batch_backend_->Put(
+                  BuildDurablePrefixKey(cluster_id_),
+                  EncodeDurablePrefix({.batch_id = 1, .last_seq = 2})));
+    ASSERT_EQ(ErrorCode::OK,
+              batch_backend_->Put(BuildBatchRecordKey(cluster_id_, 1),
+                                  EncodeOpLogBatchRecord(MakeBatch(1, 1, 2))));
+    ASSERT_EQ(ErrorCode::OK,
+              service_->Start("", oplog_endpoints_, cluster_id_));
+    for (int i = 0; i < 200 && service_->GetLatestAppliedSequenceId() < 2; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    ASSERT_EQ(2u, service_->GetLatestAppliedSequenceId());
+
+    batch_backend_->Wipe();
+    StandbySnapshot out;
+    ASSERT_EQ(ErrorCode::OK, service_->PromoteAndExportSnapshot(out));
+    EXPECT_EQ(0u, out.oplog_sequence_id);
+    EXPECT_TRUE(out.objects.empty());
+}
+
+// Only the durable prefix missing (batches still there) is not a wiped
+// backend: the standby must not throw its state away.
+TEST_F(PromotionCatchUpTest, MissingPrefixWithBatchesLeftIsNotAReset) {
+    ASSERT_EQ(ErrorCode::OK,
+              batch_backend_->Put(
+                  BuildDurablePrefixKey(cluster_id_),
+                  EncodeDurablePrefix({.batch_id = 1, .last_seq = 2})));
+    ASSERT_EQ(ErrorCode::OK,
+              batch_backend_->Put(BuildBatchRecordKey(cluster_id_, 1),
+                                  EncodeOpLogBatchRecord(MakeBatch(1, 1, 2))));
+    ASSERT_EQ(ErrorCode::OK,
+              service_->Start("", oplog_endpoints_, cluster_id_));
+    for (int i = 0; i < 200 && service_->GetLatestAppliedSequenceId() < 2; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    ASSERT_EQ(2u, service_->GetLatestAppliedSequenceId());
+
+    batch_backend_->Erase(BuildDurablePrefixKey(cluster_id_));
+    StandbySnapshot out;
+    EXPECT_EQ(ErrorCode::INCOMPLETE_OPLOG_CATCH_UP,
+              service_->PromoteAndExportSnapshot(out));
 }
 
 TEST_F(PromotionCatchUpTest, CatchesUpPrefixThatAppearsBeforePromotion) {

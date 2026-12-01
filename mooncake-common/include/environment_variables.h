@@ -206,10 +206,12 @@ struct ReplicaSelectionEnvironmentVariables {
 };
 
 struct RpcTimeoutEnvironmentVariables {
-    // Preserve atoll parsing: empty/nonnumeric values become zero, and numeric
-    // prefixes are accepted, unlike the shared typed integer parser.
+    // Read as strings and parsed strictly in rpc_timeout_config.cpp: whole
+    // numbers only; anything else is logged and ignored.
     MC_DEFINE_ENV_VAR(std::string, MC_RPC_TIMEOUT_MS);
     MC_DEFINE_ENV_VAR(std::string, MC_RPC_CONNECT_TIMEOUT_MS);
+    MC_DEFINE_ENV_VAR(std::string, MC_RPC_CONNECT_RETRIES);
+    MC_DEFINE_ENV_VAR(std::string, MC_RPC_RECONNECT_WAIT_MS);
 };
 
 struct RpcProtocolEnvironmentVariables {

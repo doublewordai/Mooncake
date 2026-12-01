@@ -181,6 +181,16 @@ class EtcdHelper {
                          const char* value, const size_t value_size);
 
     /*
+     * @brief Put a key on a lease of its own with `ttl_sec` seconds: the key
+     *        is deleted when the lease expires unless written again first.
+     * @param lease_id: The lease granted for this put (revoke it once a later
+     *        put has replaced the key, or let it expire).
+     */
+    static ErrorCode PutWithTtl(const char* key, const size_t key_size,
+                                const char* value, const size_t value_size,
+                                int64_t ttl_sec, EtcdLeaseId& lease_id);
+
+    /*
      * @brief Create a key-value pair in etcd if the key does not already exist.
      *        This is implemented via etcd transaction (CreateRevision == 0).
      * @return: OK on success; ETCD_TRANSACTION_FAIL if key already exists.

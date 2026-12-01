@@ -36,6 +36,7 @@
 #include "transport/transport.h"
 #include "config.h"
 #include "ha/leadership/leader_coordinator_factory.h"
+#include "ha/leadership/leader_view_switch.h"
 #include "types.h"
 #include "client_buffer.h"
 #include "common/network.h"
@@ -44,6 +45,7 @@
 #include "rpc_types.h"
 #include "local_hot_cache.h"
 #include "config/client_auto_discovery_config.h"
+#include "config/client_leader_wait_config.h"
 #include "device/accelerator_registry.h"
 #ifdef USE_INTRA_NVLINK
 #include "gpu_vendor/intra_nvlink.h"
@@ -68,7 +70,6 @@ std::optional<size_t> GetTransportRegistrationLimit(
 namespace {
 
 constexpr size_t kObjectChecksumD2HChunkSize = 8 * 1024 * 1024;
-constexpr auto kInitialLeaderReadyTimeout = std::chrono::seconds(30);
 
 class ScopedObjectChecksumBuffer {
    public:
@@ -644,8 +645,25 @@ ErrorCode Client::ConnectToMaster(const std::string& master_server_entry) {
             return coordinator.error();
         }
 
+        const auto ready_timeout =
+            ClientLeaderWaitConfig::FromEnvironment().ready_timeout;
+        // Errors from the backend (etcd restarting, a network blip) are
+        // retried until the same deadline: setup fails only when no master
+        // became ready in time.
+        const auto deadline = std::chrono::steady_clock::now() + ready_timeout;
         auto master_view = ha::ReadCurrentViewOrWaitForReady(
-            *coordinator.value(), kInitialLeaderReadyTimeout);
+            *coordinator.value(), ready_timeout);
+        while (!master_view && std::chrono::steady_clock::now() < deadline) {
+            LOG(WARNING) << "Reading the master view failed ("
+                         << toString(master_view.error()) << "); retrying";
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+            const auto left =
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    deadline - std::chrono::steady_clock::now());
+            if (left <= std::chrono::milliseconds::zero()) break;
+            master_view =
+                ha::ReadCurrentViewOrWaitForReady(*coordinator.value(), left);
+        }
         if (!master_view) {
             LOG(ERROR) << "Failed to discover a ready master view: "
                        << toString(master_view.error());
@@ -655,7 +673,8 @@ ErrorCode Client::ConnectToMaster(const std::string& master_server_entry) {
             // An absent ready view can mean either no elected leader or an
             // elected leader whose endpoint is still hidden during recovery.
             LOG(ERROR) << "No master became ready within "
-                       << kInitialLeaderReadyTimeout.count() << " seconds";
+                       << ready_timeout.count()
+                       << " seconds (MC_STORE_LEADER_READY_TIMEOUT_S)";
             return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
         }
 
@@ -705,20 +724,35 @@ ErrorCode Client::ConnectMasterEndpoint(const std::string& address) {
         [this, &address] { return master_client_.Connect(address); });
 }
 
-ErrorCode Client::SwitchLeader(const ha::MasterView& target_view) {
+ErrorCode Client::SwitchLeader(const ha::MasterView& target_view,
+                               bool* switched) {
+    if (switched) *switched = false;
     std::lock_guard<std::mutex> lock(leader_switch_mutex_);
 
-    if (current_master_view_.has_value()) {
-        const auto& current_view = current_master_view_.value();
-        if (target_view.view_version < current_view.view_version) {
-            return ErrorCode::OK;
+    auto action = ha::DecideLeaderViewAction(current_master_view_, target_view,
+                                             last_ping_success_.load());
+    if (action == ha::LeaderViewAction::kKeep &&
+        target_view.leader_address != current_master_view_->leader_address) {
+        // A lower version naming another master: stale, unless the HA
+        // backend was replaced by an empty one (ha::DecideLeaderViewAction).
+        // last_ping_success_ is only maintained while the heartbeat runs
+        // (a client with mounted segments), so ask the current master now.
+        if (!master_client_.Ping()) {
+            last_ping_success_.store(false);
+            action = ha::LeaderViewAction::kConnect;
         }
+    }
+    if (action == ha::LeaderViewAction::kKeep) return ErrorCode::OK;
 
-        if (target_view.view_version == current_view.view_version &&
-            target_view.leader_address == current_view.leader_address &&
-            last_ping_success_.load()) {
-            return ErrorCode::OK;
-        }
+    if (current_master_view_.has_value() &&
+        target_view.view_version < current_master_view_->view_version) {
+        LOG(WARNING) << "Master view version went backwards ("
+                     << current_master_view_->view_version << " at "
+                     << current_master_view_->leader_address << " -> "
+                     << target_view.view_version << " at "
+                     << target_view.leader_address
+                     << ") and the current master does not answer: the HA "
+                        "backend was reset; following the new view";
     }
 
     auto err = ConnectMasterEndpoint(target_view.leader_address);
@@ -729,6 +763,7 @@ ErrorCode Client::SwitchLeader(const ha::MasterView& target_view) {
 
     current_master_view_ = target_view;
     last_ping_success_.store(true);
+    if (switched) *switched = true;
     return ErrorCode::OK;
 }
 
@@ -742,7 +777,16 @@ void Client::LeaderMonitorThreadMain() {
     // responsiveness, which is driven by the watch.
     constexpr auto kViewChangeTimeout = std::chrono::milliseconds(30000);
     constexpr auto kErrorRetryInterval = std::chrono::milliseconds(1000);
+    constexpr auto kIgnoredViewRecheck = std::chrono::milliseconds(3000);
 
+    // A view SwitchLeader judged stale while the client was on
+    // `client_version`: the monitor waits for changes after it instead of
+    // after the client's own view, until the client's view changes.
+    struct IgnoredView {
+        std::optional<ViewVersionId> client_version;
+        ViewVersionId observed = 0;
+    };
+    std::optional<IgnoredView> ignored;
     while (leader_monitor_running_.load()) {
         std::optional<ViewVersionId> known_version;
         {
@@ -751,9 +795,18 @@ void Client::LeaderMonitorThreadMain() {
                 known_version = current_master_view_->view_version;
             }
         }
+        std::optional<ViewVersionId> wait_version = known_version;
+        if (ignored && ignored->client_version == known_version) {
+            wait_version = ignored->observed;
+        } else {
+            ignored.reset();
+        }
 
+        // While a view is ignored the client stays on a master it judged
+        // alive; a client without mounted segments runs no heartbeat, so
+        // re-judge every few seconds rather than at the 30 s re-sync.
         auto view_change = leader_coordinator_->WaitForViewChange(
-            known_version, kViewChangeTimeout);
+            wait_version, ignored ? kIgnoredViewRecheck : kViewChangeTimeout);
         if (!view_change) {
             LOG(WARNING) << "Failed to wait for leader view change: "
                          << toString(view_change.error());
@@ -761,6 +814,12 @@ void Client::LeaderMonitorThreadMain() {
             continue;
         }
 
+        if (view_change->timed_out) {
+            // Re-judge an ignored view now and then: a client without
+            // mounted segments runs no heartbeat, so nothing else notices
+            // that the master it kept has gone.
+            ignored.reset();
+        }
         if (!view_change->changed || !view_change->current_view.has_value()) {
             // A warming leader owns master_view without exposing a routable
             // endpoint. Acknowledge the empty observation so the next wait
@@ -784,11 +843,23 @@ void Client::LeaderMonitorThreadMain() {
             continue;
         }
 
-        auto err = SwitchLeader(view_change->current_view.value());
+        bool switched = false;
+        auto err = SwitchLeader(view_change->current_view.value(), &switched);
         if (err != ErrorCode::OK) {
             LOG(WARNING) << "Failed to switch to leader "
                          << view_change->current_view->leader_address << ": "
                          << toString(err);
+            std::this_thread::sleep_for(kErrorRetryInterval);
+            continue;
+        }
+        if (!switched) {
+            // The view was judged stale and the client kept its master, so
+            // the next wait, keyed on the client's view, would return at
+            // once with the same view. Wait on the observed one instead, and
+            // do not spin if the backend keeps reporting it.
+            ignored = IgnoredView{
+                .client_version = known_version,
+                .observed = view_change->current_view->view_version};
             std::this_thread::sleep_for(kErrorRetryInterval);
         }
     }
@@ -5421,7 +5492,8 @@ void Client::StorageHeartbeatThreadMain() {
             }
 
             const auto& next_view = current_view.value().value();
-            auto err = SwitchLeader(next_view);
+            bool switched = false;
+            auto err = SwitchLeader(next_view, &switched);
             if (err != ErrorCode::OK) {
                 LOG(ERROR) << "Failed to connect to master "
                            << next_view.leader_address << ": " << toString(err);
@@ -5429,8 +5501,21 @@ void Client::StorageHeartbeatThreadMain() {
                     std::chrono::milliseconds(fail_ping_interval_ms));
                 continue;
             }
+            if (!switched) {
+                // The view was judged stale and the current master answered
+                // when asked: keep pinging it.
+                LOG(WARNING) << "Master view " << next_view.leader_address
+                             << " (version " << next_view.view_version
+                             << ") was judged stale or is the current one, "
+                                "and the current master answered; staying "
+                                "on it";
+                std::this_thread::sleep_for(
+                    std::chrono::milliseconds(fail_ping_interval_ms));
+                continue;
+            }
 
-            LOG(INFO) << "Reconnected to master " << next_view.leader_address;
+            LOG(INFO) << "Reconnected to master " << next_view.leader_address
+                      << " (view version " << next_view.view_version << ")";
             ping_fail_count = 0;
         } else {
             const std::string current_master_address = direct_master_address_;

@@ -253,6 +253,14 @@ class HotStandbyService {
                                              PromotionCatchUpPolicy policy);
     ErrorCode FinalCatchUpBatchRecordsLocked(HaKvBackend& backend,
                                              PromotionCatchUpPolicy policy);
+    // True when the cluster's OpLog is gone from the HA backend altogether:
+    // no durable prefix, batch record, compaction floor or snapshot pointer
+    // (an etcd replaced by an empty one). False on any read error.
+    bool OpLogResetInBackendLocked(HaKvBackend& backend);
+    // Drops the applied state of a cluster whose OpLog is gone, so this
+    // standby promotes with an empty index instead of a cursor the backend
+    // can never reach again.
+    void ResetToEmptyLocked(HaKvBackend& backend);
     void StopReplicationLoop();
     void HandleSnapshotCaptureRequest(
         const OpLogBatchStandbyPollResult& result);

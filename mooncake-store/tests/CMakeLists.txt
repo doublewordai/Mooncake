@@ -51,7 +51,10 @@ add_store_test(real_client_direct_read_test real_client_direct_read_test.cpp)
 add_store_test(registered_pinned_memory_test registered_pinned_memory_test.cpp)
 add_store_test(egm_store_pool_test egm_store_pool_test.cpp)
 add_store_test(allocation_strategy_test allocation_strategy_test.cpp)
+add_store_test(host_spread_allocation_strategy_test host_spread_allocation_strategy_test.cpp)
 add_store_test(client_liveness_test client_liveness_test.cpp)
+add_store_test(client_leader_wait_config_test
+               client_leader_wait_config_test.cpp)
 add_store_test(master_config_test master_config_test.cpp)
 add_store_test(replica_selection_test replica_selection_test.cpp)
 add_store_test(replica_selection_config_test replica_selection_config_test.cpp)
@@ -348,6 +351,9 @@ add_ha_test(batch_oplog_snapshot_promotion_test
             ha/snapshot/batch_oplog/promotion_test.cpp)
 add_ha_test(batch_oplog_snapshot_rebootstrap_test
             ha/snapshot/batch_oplog/rebootstrap_test.cpp)
+add_ha_test(
+  peer_snapshot_object_store_test
+  ha/snapshot/object/backends/peer/peer_snapshot_object_store_test.cpp)
 add_store_test(non_ha_reconnect_test non_ha_reconnect_test.cpp)
 add_store_test(nvme_kv_connector_config_test nvme_kv/connector_config_test.cpp)
 add_store_test(nvme_kv_executor_config_test nvme_kv/executor_config_test.cpp)
@@ -445,6 +451,7 @@ add_ha_test(ha_backend_availability_test
             ha/leadership/ha_backend_availability_test.cpp)
 add_ha_test(leader_label_reconciler_test
             ha/leadership/leader_label_reconciler_test.cpp)
+add_ha_test(leader_view_reset_test ha/leadership/leader_view_reset_test.cpp)
 add_ha_test(oplog_batch_storage_test ha/oplog/oplog_batch_storage_test.cpp)
 add_ha_test(redis_ha_kv_backend_test ha/kv/redis_ha_kv_backend_test.cpp)
 if(STORE_USE_REDIS)
@@ -525,3 +532,10 @@ foreach(
 endforeach()
 
 add_store_test(master_heartbeat_metric_test master_heartbeat_metric_test.cpp)
+
+if(WITH_SECURE_KV)
+  add_store_test(secure_store_test secure/secure_store_test.cpp)
+  if(USE_CUDA)
+    target_link_libraries(secure_store_test PRIVATE CUDA::cudart)
+  endif()
+endif()

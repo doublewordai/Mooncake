@@ -39,6 +39,30 @@ ErrorCode EtcdHaKvBackend::Put(std::string_view key, std::string_view value) {
     return EtcdHelper::Put(key.data(), key.size(), value.data(), value.size());
 }
 
+ErrorCode EtcdHaKvBackend::PutWithTtl(std::string_view key,
+                                      std::string_view value,
+                                      std::chrono::seconds ttl) {
+    if (ttl.count() <= 0) return ErrorCode::INVALID_PARAMS;
+    EtcdLeaseId lease_id = 0;
+    const ErrorCode err =
+        EtcdHelper::PutWithTtl(key.data(), key.size(), value.data(),
+                               value.size(), ttl.count(), lease_id);
+    if (err != ErrorCode::OK) return err;
+    int64_t previous = 0;
+    {
+        std::lock_guard<std::mutex> lock(lease_mutex_);
+        auto [it, inserted] = leases_.try_emplace(std::string(key), lease_id);
+        if (!inserted) {
+            previous = it->second;
+            it->second = lease_id;
+        }
+    }
+    // The key moved to the new lease; the old one holds nothing. Revoking it
+    // is tidiness only: it would expire anyway.
+    if (previous != 0) (void)EtcdHelper::RevokeLease(previous);
+    return ErrorCode::OK;
+}
+
 ErrorCode EtcdHaKvBackend::Range(std::string_view begin_key,
                                  std::string_view end_key, size_t limit,
                                  std::vector<KvPair>& kvs) {

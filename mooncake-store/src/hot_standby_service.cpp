@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <chrono>
 #include <thread>
+#include <vector>
 
 #include "ha/kv/ha_kv_backend_factory.h"
 #include "ha_metric_manager.h"
@@ -12,7 +13,9 @@
 #include "ha/oplog/oplog_batch_standby_reader.h"
 #include "ha/oplog/oplog_test_failpoint.h"
 #include "ha/oplog/oplog_types.h"
+#include "ha/kv/ha_kv_backend.h"
 #include "ha/snapshot/batch_oplog/batch_oplog_snapshot_provider.h"
+#include "ha/snapshot/batch_oplog/metadata.h"
 
 namespace mooncake {
 
@@ -522,6 +525,54 @@ ErrorCode HotStandbyService::FinalCatchUpForPromotionLocked(
     return FinalCatchUpBatchRecordsLocked(*backend.value(), policy);
 }
 
+bool HotStandbyService::OpLogResetInBackendLocked(HaKvBackend& backend) {
+    auto absent = [&](const std::string& key) {
+        std::string value;
+        return backend.Get(key, value) == ErrorCode::ETCD_KEY_NOT_EXIST;
+    };
+    if (!absent(BuildDurablePrefixKey(cluster_id_)) ||
+        !absent(ha::BuildBatchOpLogSnapshotCompactionFloorKey(cluster_id_)) ||
+        !absent(ha::BuildBatchOpLogSnapshotLatestKey(cluster_id_)) ||
+        !absent(ha::BuildBatchOpLogSnapshotFallbackKey(cluster_id_))) {
+        return false;
+    }
+    const std::string first = BuildBatchRecordKey(cluster_id_, 0);
+    const std::string batches = first.substr(0, first.rfind('/') + 1);
+    std::string batches_end = batches;
+    batches_end.back() = static_cast<char>(batches_end.back() + 1);
+    std::vector<KvPair> kvs;
+    return backend.Range(batches, batches_end, 1, kvs) == ErrorCode::OK &&
+           kvs.empty();
+}
+
+void HotStandbyService::ResetToEmptyLocked(HaKvBackend& backend) {
+    LOG(ERROR) << "Cluster " << cluster_id_
+               << " has no OpLog in the HA backend (no durable prefix, "
+                  "batch, compaction floor or snapshot) while this standby "
+                  "applied through seq "
+               << GetLocalLastAppliedSequenceIdLocked()
+               << ": the backend was replaced by an empty one. Dropping the "
+                  "applied state; this master starts with an empty index";
+    // The reader refers to the applier, the applier to the metadata store:
+    // replace all three, reader first.
+    batch_standby_reader_.reset();
+    metadata_store_ = std::make_unique<StandbyMetadataStore>();
+    oplog_applier_ =
+        std::make_unique<OpLogApplier>(metadata_store_.get(), cluster_id_);
+    oplog_applier_->Recover(0);
+    batch_standby_reader_ = std::make_unique<OpLogBatchStandbyReader>(
+        cluster_id_, backend, *oplog_applier_);
+    batch_snapshot_baseline_.reset();
+    preserve_promotion_baseline_ = false;
+    preserved_segments_.clear();
+    {
+        std::lock_guard<std::mutex> cursor_lock(batch_snapshot_cursor_mutex_);
+        last_applied_batch_snapshot_prefix_.reset();
+    }
+    applied_seq_id_.store(0, std::memory_order_release);
+    primary_seq_id_.store(0, std::memory_order_release);
+}
+
 ErrorCode HotStandbyService::FinalCatchUpBatchRecordsLocked(
     HaKvBackend& backend, PromotionCatchUpPolicy policy) {
     std::unique_ptr<OpLogBatchStandbyReader> local_reader;
@@ -575,6 +626,20 @@ ErrorCode HotStandbyService::FinalCatchUpBatchRecordsLocked(
         } else if (policy == PromotionCatchUpPolicy::kLegacyTotalDeadline &&
                    result.error == ErrorCode::OK) {
             retry_delay = initial_retry_delay;
+        }
+        // Applied state, but no OpLog at all to reach it in: the HA backend
+        // was replaced by an empty one (a stateless etcd that restarted).
+        // The reader reports that as a failed poll (its cursor is past a
+        // prefix that no longer exists) or as an absent prefix. No standby
+        // could ever catch up, so without this every candidate fails here
+        // and the cluster stays leaderless. The store is a cache: start
+        // empty, as a reset does.
+        if ((result.error != ErrorCode::OK || !result.durable_prefix_present) &&
+            GetLocalLastAppliedSequenceIdLocked() > 0 &&
+            OpLogResetInBackendLocked(backend)) {
+            local_reader.reset();  // refers to the applier being replaced
+            ResetToEmptyLocked(backend);
+            return ErrorCode::OK;
         }
         if (result.error != ErrorCode::OK) {
             if (result.disposition !=
@@ -705,8 +770,20 @@ ErrorCode HotStandbyService::PreparePromotionLocked(
     NotifySnapshotPromotion();
     StopReplicationLoop();
     if (recovering_.load(std::memory_order_acquire)) {
-        state_machine_.ProcessEvent(StandbyEvent::PROMOTION_FAILED);
-        return ErrorCode::INCOMPLETE_OPLOG_CATCH_UP;
+        // The replication loop asks for a rebootstrap when the durable
+        // prefix falls behind its cursor. If the whole OpLog is gone (the HA
+        // backend was replaced by an empty one) no rebootstrap can succeed:
+        // start empty instead (see FinalCatchUpBatchRecordsLocked).
+        HaKvBackend* backend = catch_up_batch_kv_backend_for_testing_
+                                   ? catch_up_batch_kv_backend_for_testing_.get()
+                                   : batch_standby_kv_backend_.get();
+        if (backend && OpLogResetInBackendLocked(*backend)) {
+            ResetToEmptyLocked(*backend);
+            recovering_.store(false, std::memory_order_release);
+        } else {
+            state_machine_.ProcessEvent(StandbyEvent::PROMOTION_FAILED);
+            return ErrorCode::INCOMPLETE_OPLOG_CATCH_UP;
+        }
     }
     ErrorCode catch_up_err =
         FinalCatchUpForPromotionLocked(current_applied_seq_id, policy);

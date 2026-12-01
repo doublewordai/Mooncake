@@ -26,6 +26,11 @@
 #include <vector>
 
 #include "real_client.h"
+
+#ifdef WITH_SECURE_KV
+#include "rpc_auth.h"
+#include "secure/entry_guard.h"
+#endif
 #include "embedded_master.h"
 #include "environ.h"
 #include "environment_variables.h"
@@ -50,6 +55,7 @@
 #include "common/network.h"
 #include "common/result.h"
 #include "rpc_types.h"
+#include "rpc_registrar.h"
 #include "file_storage.h"
 #include "device/accelerator_registry.h"
 #include "default_config.h"
@@ -998,6 +1004,10 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
     const std::string &ssd_offload_path, const std::string &tenant_id,
     bool enable_client_http_server, int client_http_port,
     bool enable_embedded_master) {
+#ifdef WITH_SECURE_KV
+    if (secure::RefuseUnsealedClientSetup())
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+#endif
     this->protocol = protocol;
     this->ipc_socket_path_ = ipc_socket_path;
     if (!enable_embedded_master &&
@@ -1460,11 +1470,12 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
         // Use port 0 to let the OS auto-allocate an available port.
         offload_rpc_server_ =
             std::make_unique<coro_rpc::coro_rpc_server>(1, 0, "0.0.0.0");
-        offload_rpc_server_
-            ->register_handler<&RealClient::batch_get_offload_object>(this);
-        offload_rpc_server_
-            ->register_handler<&RealClient::release_offload_buffer>(this);
-        offload_rpc_server_->register_handler<&RealClient::verify_disk_replica>(
+        RpcRegistrar offload_handlers(*offload_rpc_server_);
+        offload_handlers
+            .register_handler<&RealClient::batch_get_offload_object>(this);
+        offload_handlers.register_handler<&RealClient::release_offload_buffer>(
+            this);
+        offload_handlers.register_handler<&RealClient::verify_disk_replica>(
             this);
         offload_rpc_server_->async_start();
         auto err = offload_rpc_server_->get_errc();
@@ -2381,6 +2392,16 @@ int RealClient::health_check() {
     return HC_HEALTHY;
 }
 
+std::string ClientHttpBindHost() {
+#ifdef WITH_SECURE_KV
+    // Unauthenticated: loopback-only in secure mode, like the master's admin
+    // server (rpc_auth.h).
+    return secure::AdminBindHost("0.0.0.0", "store client HTTP server");
+#else
+    return "0.0.0.0";
+#endif
+}
+
 int RealClient::start_http_server(int port) {
     using namespace coro_http;
 
@@ -2389,7 +2410,8 @@ int RealClient::start_http_server(int port) {
         return 0;
     }
 
-    http_server_ = std::make_unique<coro_http_server>(/*thread_num=*/1, port);
+    http_server_ = std::make_unique<coro_http_server>(/*thread_num=*/1, port,
+                                                      ClientHttpBindHost());
 
     http_server_->set_http_handler<GET>(
         "/health", [this](coro_http_request &req, coro_http_response &resp) {
@@ -9122,8 +9144,8 @@ tl::expected<ReturnType, ErrorCode> ClientRequester::invoke_rpc(
             auto ret = co_await client_pool->send_request(
                 [&](coro_io::client_reuse_hint,
                     coro_rpc::coro_rpc_client &client) {
-                    return client.send_request<ServiceMethod>(
-                        std::forward<Args>(args)...);
+                    return RpcSendRequest<ServiceMethod>(
+                        client, std::forward<Args>(args)...);
                 });
             if (!ret.has_value()) {
                 LOG(ERROR) << "Dummy Client not available";

@@ -1,5 +1,7 @@
 #include "master_service.h"
 
+#include "host_spread_allocation_strategy.h"
+
 #include <algorithm>
 #include <array>
 #include <algorithm>
@@ -210,8 +212,8 @@ MasterService::MasterService(const MasterServiceConfig& config)
       allocation_strategy_type_(config.enable_cxl
                                     ? AllocationStrategyType::CXL
                                     : config.allocation_strategy_type),
-      allocation_strategy_(CreateAllocationStrategy(allocation_strategy_type_,
-                                                    local_ssd_manager_)),
+      allocation_strategy_(WithReplicaHostSpread(CreateAllocationStrategy(
+          allocation_strategy_type_, local_ssd_manager_))),
       put_start_discard_timeout_sec_(config.put_start_discard_timeout_sec),
       put_start_release_timeout_sec_(config.put_start_release_timeout_sec),
       offloading_queue_limit_(config.offloading_queue_limit),

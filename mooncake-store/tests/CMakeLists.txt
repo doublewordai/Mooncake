@@ -427,6 +427,15 @@ add_store_test(task_integration_test task_integration_test.cpp)
 add_store_test(dummy_client_get_buffer_test dummy_client_get_buffer_test.cpp)
 add_store_test(dummy_client_probe_key_test dummy_client_probe_key_test.cpp)
 add_store_test(dummy_client_restart_test dummy_client_restart_test.cpp)
+add_store_test(real_client_shutdown_test real_client_shutdown_test.cpp)
+# Launches the real mooncake_master and mooncake_client executables and
+# SIGTERMs the client under dummy-client load.
+add_store_test(real_client_sigterm_test real_client_sigterm_test.cpp)
+target_compile_definitions(
+  real_client_sigterm_test
+  PRIVATE MOONCAKE_CLIENT_BIN="$<TARGET_FILE:mooncake_client>"
+          MOONCAKE_MASTER_BIN="$<TARGET_FILE:mooncake_master>")
+add_dependencies(real_client_sigterm_test mooncake_client mooncake_master)
 add_test(
   NAME dummy_client_object_checksum_test
   COMMAND

@@ -1,6 +1,8 @@
 #pragma once
 
+#include <condition_variable>
 #include <functional>
+#include <mutex>
 #include <optional>
 #include <unordered_set>
 
@@ -389,6 +391,13 @@ class FileStorage {
     std::thread heartbeat_thread_;
     std::atomic<bool> client_buffer_gc_running_;
     std::thread client_buffer_gc_thread_;
+    // Wakes the heartbeat and GC threads early on shutdown, so destruction
+    // does not wait out a full interval before the owner can unmount.
+    std::mutex worker_stop_mutex_;
+    std::condition_variable worker_stop_cv_;
+    // Sleeps up to `interval`; false once `running` was cleared.
+    bool SleepWhileRunning(const std::atomic<bool>& running,
+                           std::chrono::seconds interval);
     std::future<void> rescan_future_;
     std::atomic<bool> metadata_resync_pending_{false};
     // Set by DrainLocalDiskSegment under offloading_mutex_. Stops the

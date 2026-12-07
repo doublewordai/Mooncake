@@ -117,11 +117,15 @@ FileStorage::FileStorage(const FileStorageConfig& config,
 
 FileStorage::~FileStorage() {
     LOG(INFO) << "Shutdown FileStorage...";
-    heartbeat_running_ = false;
+    {
+        std::lock_guard<std::mutex> lock(worker_stop_mutex_);
+        heartbeat_running_ = false;
+        client_buffer_gc_running_ = false;
+    }
+    worker_stop_cv_.notify_all();
     if (heartbeat_thread_.joinable()) {
         heartbeat_thread_.join();
     }
-    client_buffer_gc_running_ = false;
     if (client_buffer_gc_thread_.joinable()) {
         client_buffer_gc_thread_.join();
     }
@@ -218,7 +222,8 @@ tl::expected<void, ErrorCode> FileStorage::Init() {
                   << "s, running is: " << heartbeat_running_.load();
         while (heartbeat_running_.load()) {
             Heartbeat();
-            std::this_thread::sleep_for(
+            SleepWhileRunning(
+                heartbeat_running_,
                 std::chrono::seconds(config_.heartbeat_interval_seconds));
         }
     });
@@ -1513,10 +1518,18 @@ void FileStorage::ClientBufferGCThreadFunc() {
                 }
             }
         }
-        std::this_thread::sleep_for(
+        SleepWhileRunning(
+            client_buffer_gc_running_,
             std::chrono::seconds(config_.client_buffer_gc_interval_seconds));
     }
     LOG(INFO) << "action=client_buffer_gc_thread_stopped";
+}
+
+bool FileStorage::SleepWhileRunning(const std::atomic<bool>& running,
+                                    std::chrono::seconds interval) {
+    std::unique_lock<std::mutex> lock(worker_stop_mutex_);
+    return !worker_stop_cv_.wait_for(lock, interval,
+                                     [&running] { return !running.load(); });
 }
 
 tl::expected<bool, ErrorCode> FileStorage::Exists(const std::string& key) {

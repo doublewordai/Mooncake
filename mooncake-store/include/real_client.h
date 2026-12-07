@@ -15,6 +15,7 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "common/client_buffer_allocation.h"
@@ -57,6 +58,16 @@ class ResourceTracker {
     // Register a DistributedObjectStore instance for cleanup
     void registerInstance(const std::shared_ptr<PyClient> &instance);
 
+    // Route SIGINT/SIGTERM/SIGHUP to `handler` instead of tearing down the
+    // registered instances from the signal thread and re-raising. The handler
+    // runs on the signal thread (ordinary thread context, not a signal
+    // handler) and must only request shutdown: the owner of the RPC server
+    // then drains in-flight requests before it tears the client down. It is
+    // called again for repeated signals. Pass nullptr to restore the default
+    // behaviour.
+    using ShutdownRequestHandler = std::function<void(int signal)>;
+    void setShutdownRequestHandler(ShutdownRequestHandler handler);
+
    private:
     ResourceTracker();
     ~ResourceTracker();
@@ -80,10 +91,86 @@ class ResourceTracker {
     // Ensure cleanup runs at most once
     std::atomic<bool> cleaned_{false};
 
+    std::mutex shutdown_handler_mutex_;
+    ShutdownRequestHandler shutdown_handler_;
+    // Returns true if a shutdown request handler took the signal.
+    bool forwardShutdownRequest(int signal);
+
     // Dedicated signal handling thread
     void startSignalThread();
     std::once_flag signal_once_{};
     std::jthread signal_thread_{};  // joins on destruction
+};
+
+// Admission gate for RPC work that leaves the RPC server's own IO threads
+// (handlers that co_await work posted to another pool). Stopping the
+// coro_rpc_server joins its IO threads, which drains synchronous handlers,
+// but not work posted elsewhere: such work holds a Ticket until it no longer
+// touches the client. Shutdown closes the gate, so new work is refused, then
+// waits for the admitted tickets before any client state is released.
+class RpcAdmissionGate {
+   public:
+    class Ticket {
+       public:
+        Ticket() = default;
+        explicit Ticket(RpcAdmissionGate *gate) : gate_(gate) {}
+        Ticket(Ticket &&other) noexcept
+            : gate_(std::exchange(other.gate_, nullptr)) {}
+        Ticket &operator=(Ticket &&other) noexcept {
+            if (this != &other) {
+                reset();
+                gate_ = std::exchange(other.gate_, nullptr);
+            }
+            return *this;
+        }
+        Ticket(const Ticket &) = delete;
+        Ticket &operator=(const Ticket &) = delete;
+        ~Ticket() { reset(); }
+        void reset() {
+            if (gate_) std::exchange(gate_, nullptr)->Leave();
+        }
+        explicit operator bool() const { return gate_ != nullptr; }
+
+       private:
+        RpcAdmissionGate *gate_ = nullptr;
+    };
+
+    // An empty Ticket once the gate is closed.
+    Ticket TryEnter() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (closed_) return Ticket();
+        ++in_flight_;
+        return Ticket(this);
+    }
+    void Close() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        closed_ = true;
+    }
+    bool IsClosed() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return closed_;
+    }
+    size_t InFlight() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return in_flight_;
+    }
+    // True once no admitted work remains, false on timeout.
+    bool WaitIdle(std::chrono::milliseconds timeout) {
+        std::unique_lock<std::mutex> lock(mutex_);
+        return idle_cv_.wait_for(lock, timeout,
+                                 [this] { return in_flight_ == 0; });
+    }
+
+   private:
+    void Leave() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (--in_flight_ == 0) idle_cv_.notify_all();
+    }
+
+    mutable std::mutex mutex_;
+    std::condition_variable idle_cv_;
+    size_t in_flight_ = 0;
+    bool closed_ = false;
 };
 
 class RealClient : public PyClient {
@@ -373,6 +460,21 @@ class RealClient : public PyClient {
                                  bool force = false);
 
     int tearDownAll();
+
+    // Ordered shutdown, for the owner of the RPC server that serves this
+    // client. CloseRpcAdmission() makes handlers that post work to another
+    // pool refuse new requests; DrainAdmittedRpcs() waits until the work
+    // already admitted has finished with the client (false on timeout).
+    // tearDownAll() does both itself, with a bounded wait, as a fallback.
+    void CloseRpcAdmission() { rpc_admission_.Close(); }
+    bool DrainAdmittedRpcs(std::chrono::milliseconds timeout) {
+        return rpc_admission_.WaitIdle(timeout);
+    }
+    size_t AdmittedRpcsInFlight() const { return rpc_admission_.InFlight(); }
+    // Admits one unit of posted RPC work; empty once admission is closed.
+    RpcAdmissionGate::Ticket AdmitPostedRpc() {
+        return rpc_admission_.TryEnter();
+    }
 
     // Test-only seam: when set, setup_internal() builds the NoF runtime from
     // this factory instead of CreateNofRuntime(). Not thread-safe; set before
@@ -1347,6 +1449,7 @@ class RealClient : public PyClient {
 
     // Ensure cleanup executes at most once across multiple entry points
     std::atomic<bool> closed_{false};
+    RpcAdmissionGate rpc_admission_;
 
     // Latched when teardown's NoF buffer cleanup failed: repeat teardown
     // calls retry the cleanup and keep reporting the failure until it heals.

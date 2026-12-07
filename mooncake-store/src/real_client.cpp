@@ -831,6 +831,21 @@ void ResourceTracker::registerInstance(
     instances_.push_back(instance);
 }
 
+void ResourceTracker::setShutdownRequestHandler(
+    ShutdownRequestHandler handler) {
+    std::lock_guard<std::mutex> lock(shutdown_handler_mutex_);
+    shutdown_handler_ = std::move(handler);
+}
+
+bool ResourceTracker::forwardShutdownRequest(int signal) {
+    // Called under the mutex, so clearing the handler waits for a call in
+    // progress and its captures can be destroyed right after.
+    std::lock_guard<std::mutex> lock(shutdown_handler_mutex_);
+    if (!shutdown_handler_) return false;
+    shutdown_handler_(signal);
+    return true;
+}
+
 void ResourceTracker::cleanupAllResources() {
     // Ensure this runs only once
     bool expected = false;
@@ -844,7 +859,10 @@ void ResourceTracker::cleanupAllResources() {
     for (auto &wp : instances_) {
         if (auto sp = wp.lock()) {
             LOG(INFO) << "Cleaning up DistributedObjectStore instance";
-            sp->tearDownAll();
+            if (sp->tearDownAll() != 0) {
+                LOG(ERROR) << "DistributedObjectStore teardown reported "
+                              "cleanup failures";
+            }
         }
     }
 }
@@ -913,6 +931,16 @@ void ResourceTracker::startSignalThread() {
                         break;  // graceful stop
                     }
                     continue;  // spurious
+                }
+
+                // An owner of the RPC server (the standalone mooncake_client)
+                // drains in-flight requests before teardown: hand it the
+                // request instead of tearing down under its handlers.
+                if (ResourceTracker::getInstance().forwardShutdownRequest(
+                        sig)) {
+                    LOG(INFO)
+                        << "Received signal " << sig << ", shutdown requested";
+                    continue;
                 }
 
                 // Perform cleanup in normal thread context
@@ -1991,20 +2019,32 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
         prefetcher_->Shutdown();
     }
 
+    // Refuse new posted RPC work and wait for the admitted work, which uses
+    // client_ and segment memory from another pool. The standalone server
+    // owner has normally drained it already, before stopping its RPC server.
+    rpc_admission_.Close();
+    if (!rpc_admission_.WaitIdle(std::chrono::seconds(30))) {
+        LOG(ERROR) << "Teardown proceeding with " << rpc_admission_.InFlight()
+                   << " posted RPC work item(s) still running";
+    }
+
     stop_ipc_server();
     stop_dummy_client_monitor();
     stop_http_server();
 
+    // The offload RPC server and FileStorage exist whenever SSD offload (or
+    // KVCS) was set up. FileStorage holds a Client reference and runs workers
+    // that touch segments, so stop both before the client is closed, in every
+    // configuration (not only with EGM segments).
+    if (offload_rpc_server_) {
+        offload_rpc_server_->stop();
+        offload_rpc_server_.reset();
+    }
+    file_storage_.reset();
+
     ErrorCode cleanup_error = ErrorCode::OK;
     if (client_) {
         if (!egm_segment_ptrs_.empty()) {
-            // Callers must quiesce in-flight requests before close. FileStorage
-            // owns a Client reference and workers that access segments.
-            if (offload_rpc_server_) {
-                offload_rpc_server_->stop();
-                offload_rpc_server_.reset();
-            }
-            file_storage_.reset();
             for (auto it = egm_segment_ptrs_.rbegin();
                  it != egm_segment_ptrs_.rend(); ++it) {
                 auto &owner = *it;
@@ -2022,6 +2062,22 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
                         cleanup_error = result.error();
                     (void)owner.release();
                 }
+            }
+        }
+        // Unmount every mounted segment from the master explicitly, while
+        // the master connection, the transfer engine and the backing memory
+        // are all valid. Do not rely on client_.reset() for this: other
+        // holders (FileStorage, prefetch jobs, ...) can keep Client alive, and
+        // the signal path then exits without ever running ~Client().
+        {
+            auto close_result = client_->Close();
+            if (!close_result) {
+                LOG(ERROR) << "Client close failed: "
+                           << toString(close_result.error())
+                           << "; retaining segment memory until process exit";
+                setup_segment_memory_must_leak_ = true;
+                if (cleanup_error == ErrorCode::OK)
+                    cleanup_error = close_result.error();
             }
         }
         if (client_buffer_allocator_ && client_buffer_allocator_->size() > 0 &&
@@ -6350,6 +6406,14 @@ RealClient::batch_get_into_dummy_helper(
     const std::vector<uint64_t> &dummy_buffers,
     const std::vector<size_t> &sizes, int32_t device_id,
     const UUID &client_id) {
+    // The read below runs on another pool, which stopping the RPC server does
+    // not drain: hold an admission ticket until it is done with client_.
+    auto ticket = AdmitPostedRpc();
+    if (!ticket) {
+        co_return std::vector<tl::expected<int64_t, ErrorCode>>(
+            keys.size(),
+            tl::unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS));
+    }
     // Hold shared_lock for the entire operation to prevent SHM from being
     // unmapped while batch_get_into_internal is using the translated buffers.
     auto lock = std::make_shared<std::shared_lock<std::shared_mutex>>(
@@ -9453,6 +9517,10 @@ tl::expected<QueryTaskResponse, ErrorCode> RealClient::query_task(
 async_simple::coro::Lazy<tl::expected<BatchGetOffloadObjectResponse, ErrorCode>>
 RealClient::batch_get_offload_object(const std::vector<std::string> &keys,
                                      const std::vector<int64_t> &sizes) {
+    auto ticket = AdmitPostedRpc();
+    if (!ticket) {
+        co_return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    }
     // Run SSD I/O on a dedicated thread pool so the coro_rpc IO thread is
     // free to handle ping and other RPCs. Same heap-owned state pattern as
     // batch_get_into_dummy_helper: the lambda captures only a raw pointer.
@@ -9485,6 +9553,10 @@ RealClient::batch_get_offload_object_ranges(
     const std::vector<std::string> &keys, const std::vector<int64_t> &offsets,
     const std::vector<int64_t> &sizes,
     const std::vector<int64_t> &object_sizes) {
+    auto ticket = AdmitPostedRpc();
+    if (!ticket) {
+        co_return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    }
     struct CallState {
         std::vector<std::string> keys;
         std::vector<int64_t> offsets;
@@ -9550,6 +9622,10 @@ bool RealClient::prefetch_offload_object(const std::vector<std::string> &keys,
 
 async_simple::coro::Lazy<tl::expected<VerifyDiskReplicaResponse, ErrorCode>>
 RealClient::verify_disk_replica(const VerifyDiskReplicaRequest &request) {
+    auto ticket = AdmitPostedRpc();
+    if (!ticket) {
+        co_return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    }
     if (!file_storage_) {
         LOG(ERROR) << "verify_disk_replica called but file_storage_ is null";
         co_return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);

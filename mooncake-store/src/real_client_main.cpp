@@ -11,6 +11,7 @@
 #include "common/byte_size.h"
 #include "glog_compat.h"
 #include "real_client.h"
+#include "real_client_service.h"
 #include "uds_transport.h"
 #include "version.h"
 
@@ -46,93 +47,6 @@ DEFINE_string(ipc_socket_mode, "0660",
               "--ipc_socket_path. Ignored for abstract sockets.");
 DECLARE_bool(enable_http_server);
 DECLARE_int32(http_port);
-
-namespace mooncake {
-void RegisterClientRpcService(coro_rpc::coro_rpc_server &server,
-                              RealClient &real_client) {
-    server.register_handler<&RealClient::put_dummy_helper>(&real_client);
-    server.register_handler<&RealClient::put_batch_dummy_helper>(&real_client);
-    server.register_handler<&RealClient::put_parts_dummy_helper>(&real_client);
-    server.register_handler<&RealClient::remove_internal>(&real_client);
-    server.register_handler<&RealClient::removeByRegex_internal>(&real_client);
-    server.register_handler<&RealClient::removeAll_internal>(&real_client);
-    server.register_handler<&RealClient::batchRemove_internal>(&real_client);
-    server.register_handler<&RealClient::isExist_internal>(&real_client);
-    server.register_handler<&RealClient::batchIsExist_internal>(&real_client);
-    server.register_handler<&RealClient::probeKey_internal>(&real_client);
-    server.register_handler<&RealClient::batchProbeKey_internal>(&real_client);
-    server.register_handler<&RealClient::getSize_internal>(&real_client);
-    server.register_handler<&RealClient::batch_put_from_dummy_helper>(
-        &real_client);
-    server.register_handler<
-        &RealClient::batch_put_from_multi_buffers_dummy_helper>(&real_client);
-    server.register_handler<&RealClient::batch_put_from_cuda_ipc_dummy_helper>(
-        &real_client);
-    server
-        .register_handler<&RealClient::batch_upsert_from_cuda_ipc_dummy_helper>(
-            &real_client);
-    server.register_handler<
-        &RealClient::batch_upsert_from_multi_buffers_dummy_helper>(
-        &real_client);
-    server.register_handler<&RealClient::upsert_dummy_helper>(&real_client);
-    server.register_handler<&RealClient::upsert_from_dummy_helper>(
-        &real_client);
-    server.register_handler<&RealClient::upsert_parts_dummy_helper>(
-        &real_client);
-    server.register_handler<&RealClient::batch_upsert_from_dummy_helper>(
-        &real_client);
-    server.register_handler<&RealClient::upsert_batch_dummy_helper>(
-        &real_client);
-    server.register_handler<&RealClient::batch_get_into_dummy_helper>(
-        &real_client);
-    server.register_handler<
-        &RealClient::batch_get_into_multi_buffers_dummy_helper>(&real_client);
-    server.register_handler<&RealClient::batch_get_into_cuda_ipc_dummy_helper>(
-        &real_client);
-    server.register_handler<&RealClient::get_into_range_shm_helper>(
-        &real_client);
-    server.register_handler<&RealClient::get_into_ranges_shm_helper>(
-        &real_client);
-    server.register_handler<&RealClient::get_into_ranges_staged_shm_helper>(
-        &real_client);
-    server.register_handler<&RealClient::map_shm_internal>(&real_client);
-    server.register_handler<&RealClient::ascend_shm_internal>(&real_client);
-    server.register_handler<&RealClient::ascend_ipc_shm_internal>(&real_client);
-    server.register_handler<&RealClient::ascend_unmap_shm_internal>(
-        &real_client);
-    server.register_handler<&RealClient::is_shm_mapped_internal>(&real_client);
-    server.register_handler<&RealClient::unmap_shm_internal>(&real_client);
-    server.register_handler<&RealClient::unregister_shm_buffer_internal>(
-        &real_client);
-    server.register_handler<&RealClient::service_ready_internal>(&real_client);
-    server.register_handler<&RealClient::ping>(&real_client);
-    server.register_handler<&RealClient::get_instance_id_internal>(
-        &real_client);
-    server.register_handler<&RealClient::acquire_hot_cache>(&real_client);
-    server.register_handler<&RealClient::release_hot_cache>(&real_client);
-    server.register_handler<&RealClient::batch_acquire_hot_cache>(&real_client);
-    server.register_handler<&RealClient::batch_release_hot_cache>(&real_client);
-    server.register_handler<&RealClient::acquire_hot_cache_checked>(
-        &real_client);
-    server.register_handler<&RealClient::batch_acquire_hot_cache_checked>(
-        &real_client);
-    server.register_handler<&RealClient::release_hot_cache_checked>(
-        &real_client);
-    server.register_handler<&RealClient::acquire_buffer_dummy>(&real_client);
-    server.register_handler<&RealClient::release_buffer_dummy>(&real_client);
-    server.register_handler<&RealClient::batch_acquire_buffer_dummy>(
-        &real_client);
-    server.register_handler<&RealClient::allocate_buffer_dummy>(&real_client);
-    server.register_handler<&RealClient::create_copy_task>(&real_client);
-    server.register_handler<&RealClient::create_move_task>(&real_client);
-    server.register_handler<&RealClient::query_task>(&real_client);
-    server.register_handler<&RealClient::batch_get_offload_object>(
-        &real_client);
-    server.register_handler<&RealClient::batch_get_offload_object_ranges>(
-        &real_client);
-    server.register_handler<&RealClient::release_offload_buffer>(&real_client);
-}
-}  // namespace mooncake
 
 int main(int argc, char *argv[]) {
     // Attention !!!
@@ -214,11 +128,28 @@ int main(int argc, char *argv[]) {
     }
 
     auto rpc_bind_host = getHostNameWithoutPort(FLAGS_host);
-    coro_rpc::coro_rpc_server server(FLAGS_threads, FLAGS_port, rpc_bind_host);
-    RegisterClientRpcService(server, *client_inst);
+    RealClientService::Options service_options;
+    service_options.threads = static_cast<size_t>(FLAGS_threads);
+    service_options.port = static_cast<uint16_t>(FLAGS_port);
+    service_options.address = rpc_bind_host;
+    RealClientService service(client_inst, service_options);
+
+    // Route SIGTERM/SIGINT to the owner of the RPC server: it drains the
+    // in-flight handlers before tearing the client down. Tearing down from
+    // the signal thread while the server still ran its handlers raced them
+    // on client_ and crashed the process.
+    ResourceTracker::getInstance().setShutdownRequestHandler(
+        [&service](int sig) { service.RequestShutdown(sig); });
 
     LOG(INFO) << "Starting real client service on " << rpc_bind_host << ":"
               << FLAGS_port;
+    if (auto ec = service.Start(); ec) {
+        ResourceTracker::getInstance().setShutdownRequestHandler(nullptr);
+        LOG(ERROR) << "Failed to start real client service: " << ec.message();
+        return -1;
+    }
 
-    return server.start();
+    const int rc = service.WaitAndShutdown();
+    ResourceTracker::getInstance().setShutdownRequestHandler(nullptr);
+    return rc;
 }

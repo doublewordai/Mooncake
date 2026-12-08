@@ -11094,6 +11094,28 @@ void MasterService::BatchEvict(double evict_ratio_target,
             metadata, is_evictable_memory_replica);
 
         auto reservation = ReserveBatchOpLogSlot();
+        // A full writer (a batch in flight holds the slots until it is
+        // sealed) used to end the whole pass, so a pass larger than
+        // oplog_batch_max_entries never finished and the next one started
+        // with a fresh census. Wait briefly for slots to return instead
+        // (upstream kvcache-ai/Mooncake#4866). Only this key's shard is
+        // held while waiting.
+        if (!reservation &&
+            reservation.error() == ErrorCode::TASK_PENDING_LIMIT_EXCEEDED) {
+            constexpr auto kWaitBudget = std::chrono::milliseconds(100);
+            constexpr auto kWaitStep = std::chrono::milliseconds(2);
+            const auto deadline =
+                std::chrono::steady_clock::now() + kWaitBudget;
+            while (std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(kWaitStep);
+                reservation = ReserveBatchOpLogSlot();
+                if (reservation ||
+                    reservation.error() !=
+                        ErrorCode::TASK_PENDING_LIMIT_EXCEEDED) {
+                    break;
+                }
+            }
+        }
         if (!reservation) {
             LOG(WARNING) << "BatchEvict: OpLog reservation failed for key="
                          << key

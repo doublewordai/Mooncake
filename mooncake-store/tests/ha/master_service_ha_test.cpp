@@ -2434,13 +2434,19 @@ TEST_F(MasterServiceHATest, RemountBeforeDeadlineKeepsRestoredObjects) {
                     .RestoreFromStandbySnapshot(
                         {object}, 7, {MakeStandbyMemorySegment(endpoint)})
                     .has_value());
-    ASSERT_TRUE(service.ReMountSegment({MakeSegment(endpoint)}, generate_uuid())
-                    .has_value());
+    const UUID owner = generate_uuid();
+    ASSERT_TRUE(
+        service.ReMountSegment({MakeSegment(endpoint)}, owner).has_value());
     EXPECT_EQ(MasterMetricManager::instance().get_segments_awaiting_remount(),
               0);
 
-    std::this_thread::sleep_for(std::chrono::milliseconds(2300));
+    // Past the deadline, with the owner alive (pinging), nothing is expired.
+    for (int i = 0; i < 12; ++i) {
+        ASSERT_TRUE(service.Ping(owner).has_value());
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    }
     peer.ExpireAbandonedRemountsForTesting();
+    ASSERT_TRUE(service.Ping(owner).has_value());
     auto replicas = service.GetReplicaList(key, kDefaultTenant);
     ASSERT_TRUE(replicas.has_value()) << toString(replicas.error());
     EXPECT_FALSE(HasInvalidMemoryHandleForTesting(service, kDefaultTenant, key));

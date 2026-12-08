@@ -1088,9 +1088,12 @@ auto MasterService::ReMountSegment(const std::vector<Segment>& segments,
             }
             invalid_replica_endpoints_.erase(restore.segment.te_endpoint);
             invalid_replica_endpoints_.erase(restore.segment.name);
+            invalid_endpoint_deadlines_.erase(restore.segment.te_endpoint);
+            invalid_endpoint_deadlines_.erase(restore.segment.name);
             standby_allocator_keepalive_.erase(restore.segment.te_endpoint);
             standby_allocator_keepalive_.erase(restore.segment.name);
         }
+        PublishSegmentsAwaitingRemountLocked();
         for (const auto* metadata : affected_objects) {
             metadata->GrantReadLease(
                 std::chrono::milliseconds(default_kv_lease_ttl_));
@@ -4225,6 +4228,7 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyState(
         standby_memory_segments_ = prev_standby_memory_segments;
         standby_allocator_keepalive_ = prev_standby_allocator_keepalive;
         invalid_replica_endpoints_ = prev_invalid_replica_endpoints;
+        PublishSegmentsAwaitingRemountLocked();
         for (const auto& [client_id, record] : new_known_owner_records) {
             client_liveness_records_.erase(client_id);
             MasterMetricManager::instance().on_client_liveness_record_removed(
@@ -4240,6 +4244,22 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyState(
     standby_memory_segments_ = std::move(restored_memory_segments);
     standby_allocator_keepalive_ = std::move(restored_allocators);
     invalid_replica_endpoints_ = std::move(restored_invalid_endpoints);
+    {
+        const auto remount_deadline =
+            std::chrono::steady_clock::now() +
+            std::chrono::seconds(client_active_ttl_sec_ +
+                                 client_suspicion_ttl_sec_);
+        for (const auto& endpoint : invalid_replica_endpoints_) {
+            invalid_endpoint_deadlines_.try_emplace(endpoint,
+                                                    remount_deadline);
+        }
+        if (!invalid_endpoint_deadlines_.empty()) {
+            const int64_t ns = remount_deadline.time_since_epoch().count();
+            const int64_t cur = next_remount_deadline_ns_.load();
+            next_remount_deadline_ns_.store(cur == 0 ? ns : std::min(cur, ns));
+        }
+        PublishSegmentsAwaitingRemountLocked();
+    }
     for (auto& [client_id, record] : new_known_owner_records) {
         // Copy, not move: rollback_restored_state() still needs a valid
         // record (state() for the removal metric) when a later durable
@@ -11968,8 +11988,82 @@ void MasterService::NoFBatchEvict(double evict_ratio_target,
             << ", total_freed_size=" << total_freed_size;
 }
 
+void MasterService::PublishSegmentsAwaitingRemountLocked() const {
+    int64_t awaiting = 0;
+    for (const auto& seg : standby_memory_segments_) {
+        if (invalid_replica_endpoints_.contains(seg.transport_endpoint)) {
+            ++awaiting;
+        }
+    }
+    MasterMetricManager::instance().set_segments_awaiting_remount(awaiting);
+}
+
+void MasterService::ExpireAbandonedRemounts() {
+    const auto now = std::chrono::steady_clock::now();
+    const int64_t next = next_remount_deadline_ns_.load();
+    if (next == 0 || now.time_since_epoch().count() < next) {
+        return;
+    }
+    std::vector<std::string> expired;
+    {
+        std::unique_lock<std::shared_mutex> client_lock(client_mutex_);
+        std::unique_lock<std::shared_mutex> snapshot_lock(master_state_mutex_);
+        for (auto it = invalid_endpoint_deadlines_.begin();
+             it != invalid_endpoint_deadlines_.end();) {
+            if (!invalid_replica_endpoints_.contains(it->first)) {
+                it = invalid_endpoint_deadlines_.erase(it);
+                continue;
+            }
+            if (now < it->second) {
+                ++it;
+                continue;
+            }
+            const std::string endpoint = it->first;
+            expired.push_back(endpoint);
+            invalid_replica_endpoints_.erase(endpoint);
+            standby_allocator_keepalive_.erase(endpoint);
+            if (auto acc = standby_accounted_memory_bytes_.find(endpoint);
+                acc != standby_accounted_memory_bytes_.end()) {
+                MasterMetricManager::instance().dec_allocated_mem_size(
+                    acc->first, static_cast<int64_t>(acc->second));
+                standby_accounted_memory_bytes_.erase(acc);
+            }
+            std::erase_if(standby_memory_segments_,
+                          [&endpoint](const StandbySegmentInfo& seg) {
+                              return seg.transport_endpoint == endpoint ||
+                                     seg.segment_name == endpoint;
+                          });
+            it = invalid_endpoint_deadlines_.erase(it);
+        }
+        int64_t earliest = 0;
+        for (const auto& [endpoint, deadline] : invalid_endpoint_deadlines_) {
+            const int64_t ns = deadline.time_since_epoch().count();
+            if (earliest == 0 || ns < earliest) {
+                earliest = ns;
+            }
+        }
+        next_remount_deadline_ns_.store(earliest);
+        if (!expired.empty()) {
+            PublishSegmentsAwaitingRemountLocked();
+        }
+    }
+    if (expired.empty()) {
+        return;
+    }
+    std::string joined;
+    for (const auto& e : expired) {
+        joined += (joined.empty() ? "" : ",") + e;
+    }
+    LOG(WARNING) << "action=expire_abandoned_remount, endpoints=" << joined
+                 << ", reason=no remount within "
+                 << (client_active_ttl_sec_ + client_suspicion_ttl_sec_)
+                 << " s of the standby restore";
+    ClearInvalidHandles();
+}
+
 void MasterService::ClientMonitorFunc() {
     while (client_monitor_running_) {
+        ExpireAbandonedRemounts();
         const auto now = ClientLivenessRecord::Clock::now();
         std::vector<std::pair<UUID, std::shared_ptr<ClientLivenessRecord>>>
             clients;

@@ -72,6 +72,11 @@ MasterMetricManager::MasterMetricManager()
       // Initialize cluster metrics
       active_clients_("master_active_clients",
                       "Total number of active clients"),
+      segments_awaiting_remount_(
+          "master_segments_awaiting_remount",
+          "Memory segments restored by a standby promotion whose owner has "
+          "not remounted yet; their objects are unreadable until it does or "
+          "the remount deadline passes"),
       client_liveness_active_clients_(
           "master_client_liveness_active_clients",
           "Store Client liveness records currently Active"),
@@ -566,6 +571,7 @@ void MasterMetricManager::update_metrics_for_zero_output() {
     key_count_.update(0);
     soft_pin_key_count_.update(0);
     active_clients_.update(0);
+    segments_awaiting_remount_.update(0);
     client_liveness_active_clients_.update(0);
     client_liveness_suspected_clients_.update(0);
     client_liveness_offline_clients_.update(0);
@@ -975,6 +981,14 @@ int64_t MasterMetricManager::get_soft_pin_key_count() {
 }
 
 // Cluster Metrics
+void MasterMetricManager::set_segments_awaiting_remount(int64_t val) {
+    segments_awaiting_remount_.update(val);
+}
+
+int64_t MasterMetricManager::get_segments_awaiting_remount() {
+    return segments_awaiting_remount_.value();
+}
+
 void MasterMetricManager::inc_active_clients(int64_t val) {
     active_clients_.inc(val);
 }
@@ -2046,6 +2060,7 @@ std::string MasterMetricManager::serialize_metrics() {
     serialize_metric(key_count_);
     serialize_metric(soft_pin_key_count_);
     serialize_metric(active_clients_);
+    serialize_metric(segments_awaiting_remount_);
     serialize_metric(client_liveness_active_clients_);
     serialize_metric(client_liveness_suspected_clients_);
     serialize_metric(client_liveness_offline_clients_);

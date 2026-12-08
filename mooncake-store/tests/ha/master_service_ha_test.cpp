@@ -2365,6 +2365,119 @@ TEST_F(MasterServiceHATest, RemountMakesRestoredMemoryReplicaReady) {
               3072);
 }
 
+// A standby promotion restores every memory segment as "awaiting remount".
+// An owner that died before the new leader served never remounts and has no
+// liveness record, so without a deadline its objects stayed unreadable,
+// unevictable and un-rewritable for the life of the store (DW-1288).
+TEST_F(MasterServiceHATest, AbandonedStandbySegmentExpiresAfterRemountDeadline) {
+    MasterService service(MasterServiceConfig::builder()
+                              .set_enable_ha(false)
+                              .set_client_active_ttl_sec(1)
+                              .set_client_suspicion_ttl_sec(1)
+                              .build());
+    MasterServiceTestPeer peer(service);
+    const std::string endpoint = "abandoned_standby_segment";
+    const std::string key = "abandoned_standby_key";
+    const auto metric_before =
+        MasterMetricManager::instance().get_allocated_mem_size();
+    auto object = MakeStandbyObject(key, endpoint);
+    object.metadata.replicas.front()
+        .get_memory_descriptor()
+        .buffer_descriptor.buffer_address_ = kDefaultSegmentBase;
+    ASSERT_TRUE(service
+                    .RestoreFromStandbySnapshot(
+                        {object}, 7, {MakeStandbyMemorySegment(endpoint)})
+                    .has_value());
+    EXPECT_EQ(MasterMetricManager::instance().get_segments_awaiting_remount(),
+              1);
+
+    // Before the deadline nothing changes: the owner may still remount.
+    peer.ExpireAbandonedRemountsForTesting();
+    auto before = service.GetReplicaList(key, kDefaultTenant);
+    ASSERT_FALSE(before.has_value());
+    EXPECT_EQ(before.error(), ErrorCode::REPLICA_IS_NOT_READY);
+
+    // Grace = client_active_ttl_sec + client_suspicion_ttl_sec = 2 s.
+    std::this_thread::sleep_for(std::chrono::milliseconds(2300));
+    peer.ExpireAbandonedRemountsForTesting();
+    EXPECT_EQ(MasterMetricManager::instance().get_segments_awaiting_remount(),
+              0);
+    auto after = service.GetReplicaList(key, kDefaultTenant);
+    ASSERT_FALSE(after.has_value());
+    EXPECT_EQ(after.error(), ErrorCode::OBJECT_NOT_FOUND);
+    EXPECT_EQ(MasterMetricManager::instance().get_allocated_mem_size() -
+                  metric_before,
+              0);
+
+    // The key can be written again, and lands readable on a live segment.
+    auto live = PrepareSimpleSegment(service, "live_segment_after_expiry");
+    PutObjectOnSegment(service, live.client_id, key,
+                       "live_segment_after_expiry");
+    auto rewritten = service.GetReplicaList(key, kDefaultTenant);
+    ASSERT_TRUE(rewritten.has_value()) << toString(rewritten.error());
+}
+
+TEST_F(MasterServiceHATest, RemountBeforeDeadlineKeepsRestoredObjects) {
+    MasterService service(MasterServiceConfig::builder()
+                              .set_enable_ha(false)
+                              .set_client_active_ttl_sec(1)
+                              .set_client_suspicion_ttl_sec(1)
+                              .build());
+    MasterServiceTestPeer peer(service);
+    const std::string endpoint = "promptly_remounted_segment";
+    const std::string key = "promptly_remounted_key";
+    auto object = MakeStandbyObject(key, endpoint);
+    object.metadata.replicas.front()
+        .get_memory_descriptor()
+        .buffer_descriptor.buffer_address_ = kDefaultSegmentBase;
+    ASSERT_TRUE(service
+                    .RestoreFromStandbySnapshot(
+                        {object}, 7, {MakeStandbyMemorySegment(endpoint)})
+                    .has_value());
+    ASSERT_TRUE(service.ReMountSegment({MakeSegment(endpoint)}, generate_uuid())
+                    .has_value());
+    EXPECT_EQ(MasterMetricManager::instance().get_segments_awaiting_remount(),
+              0);
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(2300));
+    peer.ExpireAbandonedRemountsForTesting();
+    auto replicas = service.GetReplicaList(key, kDefaultTenant);
+    ASSERT_TRUE(replicas.has_value()) << toString(replicas.error());
+    EXPECT_FALSE(HasInvalidMemoryHandleForTesting(service, kDefaultTenant, key));
+}
+
+TEST_F(MasterServiceHATest, OwnerReturningAfterRemountDeadlineMountsFresh) {
+    MasterService service(MasterServiceConfig::builder()
+                              .set_enable_ha(false)
+                              .set_client_active_ttl_sec(1)
+                              .set_client_suspicion_ttl_sec(1)
+                              .build());
+    MasterServiceTestPeer peer(service);
+    const std::string endpoint = "late_owner_segment";
+    const std::string key = "late_owner_key";
+    auto object = MakeStandbyObject(key, endpoint);
+    object.metadata.replicas.front()
+        .get_memory_descriptor()
+        .buffer_descriptor.buffer_address_ = kDefaultSegmentBase;
+    ASSERT_TRUE(service
+                    .RestoreFromStandbySnapshot(
+                        {object}, 7, {MakeStandbyMemorySegment(endpoint)})
+                    .has_value());
+    std::this_thread::sleep_for(std::chrono::milliseconds(2300));
+    peer.ExpireAbandonedRemountsForTesting();
+
+    // The owner comes back late: its segment mounts as a new, empty one.
+    const UUID client_id = generate_uuid();
+    ASSERT_TRUE(
+        service.ReMountSegment({MakeSegment(endpoint)}, client_id).has_value());
+    auto old = service.GetReplicaList(key, kDefaultTenant);
+    ASSERT_FALSE(old.has_value());
+    EXPECT_EQ(old.error(), ErrorCode::OBJECT_NOT_FOUND);
+    PutObjectOnSegment(service, client_id, key, endpoint);
+    auto rewritten = service.GetReplicaList(key, kDefaultTenant);
+    ASSERT_TRUE(rewritten.has_value()) << toString(rewritten.error());
+}
+
 TEST_F(MasterServiceHATest, RemountRestoresCachelibMemoryReplica) {
     MasterService service(
         MasterServiceConfig::builder()

@@ -492,6 +492,20 @@ Client::Client(const std::string& local_hostname,
 }
 
 Client::~Client() {
+    auto result = Close();
+    if (!result) {
+        LOG(ERROR) << "Client closed with cleanup failures in destructor: "
+                   << toString(result.error());
+    }
+}
+
+tl::expected<void, ErrorCode> Client::Close() {
+    std::lock_guard<std::mutex> close_lock(close_mutex_);
+    if (close_result_.has_value()) {
+        return *close_result_;
+    }
+    ErrorCode first_error = ErrorCode::OK;
+
     task_poll_running_ = false;
     if (task_poll_thread_.joinable()) {
         task_poll_thread_.join();
@@ -544,9 +558,21 @@ Client::~Client() {
     for (auto& segment : mounted_segments_copy) {
         auto result =
             UnmountSegment(reinterpret_cast<void*>(segment.base), segment.size);
-        if (!result) {
-            LOG(ERROR) << "Failed to unmount segment in destructor: "
-                       << toString(result.error());
+        if (result) {
+            LOG(INFO) << "Unmounted segment " << segment.id << " ("
+                      << segment.name << ") from master on close";
+            continue;
+        }
+        LOG(ERROR) << "Failed to unmount segment " << segment.id
+                   << " on close: " << toString(result.error());
+        if (first_error == ErrorCode::OK) first_error = result.error();
+        // The master still publishes it, but no local transfer may target
+        // it once its backing memory is released: drop the registration.
+        int rc = transfer_engine_->unregisterLocalMemory(
+            reinterpret_cast<void*>(segment.base));
+        if (rc != 0 && rc != ERR_ADDRESS_NOT_REGISTERED) {
+            LOG(ERROR) << "Failed to unregister transfer buffer of segment "
+                       << segment.id << " on close: " << rc;
         }
     }
 
@@ -555,8 +581,11 @@ Client::~Client() {
         int rc = transfer_engine_->unregisterLocalMemory(
             reinterpret_cast<void*>(segment.base));
         if (rc != 0 && rc != ERR_ADDRESS_NOT_REGISTERED) {
-            LOG(ERROR) << "Failed to unregister transfer buffer in destructor: "
+            LOG(ERROR) << "Failed to unregister transfer buffer on close: "
                        << rc;
+            if (first_error == ErrorCode::OK) {
+                first_error = ErrorCode::INTERNAL_ERROR;
+            }
         }
     }
 
@@ -577,6 +606,14 @@ Client::~Client() {
     hot_cache_handler_.reset();
     UnregisterLocalHotCacheMemory();
     hot_cache_.reset();
+
+    if (first_error == ErrorCode::OK) {
+        close_result_ = tl::expected<void, ErrorCode>{};
+    } else {
+        close_result_ =
+            tl::expected<void, ErrorCode>(tl::unexpected(first_error));
+    }
+    return *close_result_;
 }
 
 ReplicateConfig Client::AttachHostId(const ReplicateConfig& config) const {

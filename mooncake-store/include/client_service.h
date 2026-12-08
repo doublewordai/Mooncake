@@ -77,7 +77,23 @@ class QueryResult {
  */
 class Client {
    public:
+    // Falls back to Close() for a Client that was never closed explicitly.
     virtual ~Client();
+
+    /**
+     * @brief Stops the client's workers and unmounts every mounted segment
+     *        from the master, then unregisters it from the transfer engine.
+     *
+     * Call it while the master connection, the transfer engine and the
+     * segments' backing memory are all still valid, before that memory is
+     * released. It is idempotent: later calls return the first call's
+     * result. The destructor calls it as a fallback.
+     *
+     * @return An error if any segment could not be unmounted from the master
+     *         or unregistered from the transfer engine. The caller must then
+     *         keep the backing memory mapped: a peer may still address it.
+     */
+    tl::expected<void, ErrorCode> Close();
 
     // One topology/registration snapshot serves every key or fragment in a
     // batch. Returned names remain owned by that snapshot.
@@ -1173,6 +1189,10 @@ class Client {
     std::mutex graceful_unmount_timer_mutex_;
     std::condition_variable graceful_unmount_timer_cv_;
     bool graceful_unmount_timer_stopping_{false};
+
+    // Close() runs once; later calls return its first result.
+    std::mutex close_mutex_;
+    std::optional<tl::expected<void, ErrorCode>> close_result_;
 
     // Configuration
     const std::string local_hostname_;

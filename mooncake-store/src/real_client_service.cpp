@@ -2,6 +2,8 @@
 
 #include <glog/logging.h>
 
+#include <cerrno>
+#include <cstdlib>
 #include <utility>
 
 namespace mooncake {
@@ -64,6 +66,8 @@ void RegisterClientRpcService(coro_rpc::coro_rpc_server &server,
         &real_client);
     server.register_handler<&RealClient::service_ready_internal>(&real_client);
     server.register_handler<&RealClient::ping>(&real_client);
+    server.register_handler<&RealClient::validate_dummy_tenant_internal>(
+        &real_client);
     server.register_handler<&RealClient::get_instance_id_internal>(
         &real_client);
     server.register_handler<&RealClient::acquire_hot_cache>(&real_client);
@@ -89,6 +93,22 @@ void RegisterClientRpcService(coro_rpc::coro_rpc_server &server,
     server.register_handler<&RealClient::batch_get_offload_object_ranges>(
         &real_client);
     server.register_handler<&RealClient::release_offload_buffer>(&real_client);
+}
+
+std::chrono::milliseconds RealClientService::DrainTimeoutFromEnv() {
+    const char *env = std::getenv("MC_SHUTDOWN_DRAIN_TIMEOUT_S");
+    if (env == nullptr || *env == '\0') return kDefaultDrainTimeout;
+    char *end = nullptr;
+    errno = 0;
+    const long long seconds = std::strtoll(env, &end, 10);
+    if (errno != 0 || end == env || *end != '\0' || seconds <= 0 ||
+        seconds > 3600) {
+        LOG(WARNING) << "Ignoring invalid MC_SHUTDOWN_DRAIN_TIMEOUT_S='" << env
+                     << "' (expected whole seconds in 1..3600); using "
+                     << kDefaultDrainTimeout.count() / 1000 << " s";
+        return kDefaultDrainTimeout;
+    }
+    return std::chrono::seconds(seconds);
 }
 
 const char *RealClientService::PhaseName(Phase phase) {

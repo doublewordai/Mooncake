@@ -44,12 +44,20 @@ class RealClientService {
     };
     static const char *PhaseName(Phase phase);
 
+    static constexpr std::chrono::milliseconds kDefaultDrainTimeout =
+        std::chrono::seconds(15);
+    // MC_SHUTDOWN_DRAIN_TIMEOUT_S (whole seconds, > 0) if set and valid,
+    // else kDefaultDrainTimeout.
+    static std::chrono::milliseconds DrainTimeoutFromEnv();
+
     struct Options {
         size_t threads = 1;
         uint16_t port = 0;
         std::string address = "0.0.0.0";
-        // Bound on step 2; teardown proceeds (and logs) after it.
-        std::chrono::milliseconds drain_timeout = std::chrono::seconds(30);
+        // Bound on step 2; teardown proceeds (and logs) after it. Kept well
+        // inside a 30 s Kubernetes terminationGracePeriodSeconds, which must
+        // also cover steps 3 and 4. See DrainTimeoutFromEnv().
+        std::chrono::milliseconds drain_timeout = kDefaultDrainTimeout;
         // Register RegisterClientRpcService's handlers. Tests may register
         // their own on server() instead or in addition.
         bool register_client_handlers = true;

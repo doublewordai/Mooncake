@@ -2555,7 +2555,8 @@ PYBIND11_MODULE(_store, m) {
             "setup_dummy",
             [](MooncakeStorePyWrapper &self, size_t mem_pool_size,
                size_t local_buffer_size, const std::string &server_address,
-               const std::string &ipc_socket_path) {
+               const std::string &ipc_socket_path,
+               const std::string &tenant_id) {
                 auto &resource_tracker = ResourceTracker::getInstance();
                 self.use_dummy_client_ = true;
                 self.store_ = std::make_shared<DummyClient>();
@@ -2582,17 +2583,32 @@ PYBIND11_MODULE(_store, m) {
                     LOG(INFO) << "Dummy client IPC socket: abstract name "
                               << socket_path;
                 }
-                return self.store_->setup_dummy(mem_pool_size,
-                                                local_buffer_size,
-                                                server_address, socket_path);
+                // Precedence: argument, then MOONCAKE_TENANT_ID; empty (or
+                // "default") keeps the real client's own tenant.
+                std::string tenant = tenant_id;
+                if (tenant.empty()) {
+                    const char *env_tenant = std::getenv("MOONCAKE_TENANT_ID");
+                    if (env_tenant != nullptr) tenant = env_tenant;
+                }
+                if (!tenant.empty()) {
+                    LOG(INFO) << "Dummy client tenant: " << tenant;
+                }
+                return self.store_->setup_dummy(
+                    mem_pool_size, local_buffer_size, server_address,
+                    socket_path, tenant);
             },
             py::arg("mem_pool_size"), py::arg("local_buffer_size"),
             py::arg("server_address"), py::arg("ipc_socket_path") = "",
+            py::arg("tenant_id") = "",
             "Set up a dummy client that forwards to a real client at "
             "server_address. ipc_socket_path selects the Unix socket used to "
             "share memory with the real client: a path starting with '/' is "
             "a filesystem socket; empty uses env MOONCAKE_IPC_SOCKET_PATH, "
-            "then the abstract socket @mooncake_client_<port>.sock.")
+            "then the abstract socket @mooncake_client_<port>.sock. "
+            "tenant_id runs this client's operations under that tenant on "
+            "the real client (e.g. one registered with a strict multi-tenant "
+            "master); empty uses env MOONCAKE_TENANT_ID, then the real "
+            "client's own tenant.")
         .def("init_all",
              [](MooncakeStorePyWrapper &self, const std::string &protocol,
                 const std::string &device_name,

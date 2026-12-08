@@ -132,6 +132,9 @@ int main(int argc, char *argv[]) {
     service_options.threads = static_cast<size_t>(FLAGS_threads);
     service_options.port = static_cast<uint16_t>(FLAGS_port);
     service_options.address = rpc_bind_host;
+    service_options.drain_timeout = RealClientService::DrainTimeoutFromEnv();
+    LOG(INFO) << "Shutdown drain timeout: "
+              << service_options.drain_timeout.count() << " ms";
     RealClientService service(client_inst, service_options);
 
     // Route SIGTERM/SIGINT to the owner of the RPC server: it drains the

@@ -436,6 +436,14 @@ target_compile_definitions(
   PRIVATE MOONCAKE_CLIENT_BIN="$<TARGET_FILE:mooncake_client>"
           MOONCAKE_MASTER_BIN="$<TARGET_FILE:mooncake_master>")
 add_dependencies(real_client_sigterm_test mooncake_client mooncake_master)
+# Launches a strict multi-tenant mooncake_master and a mooncake_client, and
+# checks that dummies set up with a tenant run as that tenant.
+add_store_test(dummy_client_tenant_test dummy_client_tenant_test.cpp)
+target_compile_definitions(
+  dummy_client_tenant_test
+  PRIVATE MOONCAKE_CLIENT_BIN="$<TARGET_FILE:mooncake_client>"
+          MOONCAKE_MASTER_BIN="$<TARGET_FILE:mooncake_master>")
+add_dependencies(dummy_client_tenant_test mooncake_client mooncake_master)
 add_test(
   NAME dummy_client_object_checksum_test
   COMMAND

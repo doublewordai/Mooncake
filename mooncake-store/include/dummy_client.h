@@ -46,9 +46,15 @@ class DummyClient : public PyClient {
         return -1;
     };
 
+    // tenant_id: the tenant this dummy's operations run under on the
+    // RealClient (puts, reads, exists, removes, ...: admitted, scoped and
+    // charged as that tenant, e.g. one registered with a strict
+    // multi-tenant master). Empty or "default" keeps the RealClient's own
+    // tenant, as before. A RealClient too old to honor it is refused.
     int setup_dummy(size_t mem_pool_size, size_t local_buffer_size,
                     const std::string &server_address,
-                    const std::string &ipc_socket_path);
+                    const std::string &ipc_socket_path,
+                    const std::string &tenant_id = "");
 
     int initAll(const std::string &protocol, const std::string &device_name,
                 size_t mount_segment_size) {
@@ -218,6 +224,9 @@ class DummyClient : public PyClient {
 
     const UUID &client_id() const { return client_id_; }
 
+    // The tenant set by setup_dummy; empty means the RealClient's own.
+    const std::string &tenant_id() const { return tenant_id_; }
+
     // Test only: called with a step name at fixed points of re-registration
     // ("after_local_registered": the fresh allocator segment is registered,
     // the other buffers not yet), so a test can change the RealClient's state
@@ -375,6 +384,14 @@ class DummyClient : public PyClient {
     // For shared memory management
     ShmHelper *shm_helper_ = nullptr;
     std::string ipc_socket_path_;
+
+    // Sent as the request attachment of every RPC when non-empty, so the
+    // RealClient runs it under this tenant (RealClient::DummyRequestTenant).
+    // Set by setup_dummy before the first RPC and not changed while set up.
+    std::string tenant_id_;
+    // Whether the RealClient accepts tenant_id_ (validate_dummy_tenant_
+    // internal). An empty tenant needs no check.
+    bool owner_accepts_tenant();
 
     // The segment the RealClient builds this dummy's buffer allocator over
     // (registered with is_local). Allocator-backed BufferHandles keep the

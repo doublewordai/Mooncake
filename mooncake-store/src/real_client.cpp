@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "real_client.h"
+#include "tenant_scope.h"
 
 #include <random>
 #include "embedded_master.h"
@@ -91,6 +92,31 @@ DEFINE_int32(http_port, 9300,
 namespace mooncake {
 namespace {
 constexpr std::chrono::seconds kIpcRequestRecvTimeout{5};
+
+// The tenant a DummyClient asked this RPC to run under: the request
+// attachment it sends with every call once setup_dummy() was given a tenant
+// (see DummyClient::invoke_rpc). Empty means the owner's own tenant, which
+// is also all an older dummy sends.
+//
+// Only read at the entry of a RealClientService handler running on its IO
+// thread: coro_rpc sets its thread-local context right before each
+// synchronous handler and never clears it, so a read anywhere else could see
+// a finished request. Called on a thread that is not an RPC IO thread (the
+// owner's own Python API) the context is null and nothing is overridden, and
+// inside an active scope (a handler calling another) the outer one stands.
+std::string DummyRequestTenant() {
+    if (ScopedTenantOverride::Current() != nullptr) return {};
+    auto *ctx = coro_rpc::get_context();
+    if (ctx == nullptr) return {};
+    return std::string(ctx->get_request_attachment());
+}
+}  // namespace
+
+// Runs the rest of the enclosing RPC handler under the calling dummy's tenant.
+#define MC_DUMMY_TENANT_SCOPE() \
+    ScopedTenantOverride dummy_tenant_scope_(DummyRequestTenant())
+
+namespace {
 
 size_t DivideRoundUp(size_t value, size_t divisor) {
     return value / divisor + (value % divisor != 0);
@@ -2859,6 +2885,7 @@ tl::expected<void, ErrorCode> RealClient::put_internal(
 tl::expected<void, ErrorCode> RealClient::put_dummy_helper(
     const std::string &key, std::span<const char> value,
     const ReplicateConfig &config, const UUID &client_id) {
+    MC_DUMMY_TENANT_SCOPE();
     std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
     auto it = shm_contexts_.find(client_id);
     if (it == shm_contexts_.end()) {
@@ -2968,6 +2995,7 @@ tl::expected<void, ErrorCode> RealClient::put_batch_dummy_helper(
     const std::vector<std::string> &keys,
     const std::vector<std::span<const char>> &values,
     const ReplicateConfig &config, const UUID &client_id) {
+    MC_DUMMY_TENANT_SCOPE();
     std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
     auto it = shm_contexts_.find(client_id);
     if (it == shm_contexts_.end()) {
@@ -3071,6 +3099,7 @@ tl::expected<void, ErrorCode> RealClient::put_parts_internal(
 tl::expected<void, ErrorCode> RealClient::put_parts_dummy_helper(
     const std::string &key, std::vector<std::span<const char>> values,
     const ReplicateConfig &config, const UUID &client_id) {
+    MC_DUMMY_TENANT_SCOPE();
     std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
     auto it = shm_contexts_.find(client_id);
     if (it == shm_contexts_.end()) {
@@ -3109,6 +3138,7 @@ int RealClient::put_parts(const std::string &key,
 
 tl::expected<void, ErrorCode> RealClient::remove_internal(
     const std::string &key, bool force) {
+    MC_DUMMY_TENANT_SCOPE();
     if (!client_) {
         LOG(ERROR) << "Client is not initialized";
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
@@ -3126,6 +3156,7 @@ int RealClient::remove(const std::string &key, bool force) {
 
 tl::expected<long, ErrorCode> RealClient::removeByRegex_internal(
     const std::string &str, bool force) {
+    MC_DUMMY_TENANT_SCOPE();
     if (!client_) {
         LOG(ERROR) << "Client is not initialized";
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
@@ -3138,6 +3169,7 @@ long RealClient::removeByRegex(const std::string &str, bool force) {
 }
 
 tl::expected<int64_t, ErrorCode> RealClient::removeAll_internal(bool force) {
+    MC_DUMMY_TENANT_SCOPE();
     if (!client_) {
         LOG(ERROR) << "Client is not initialized";
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
@@ -3151,6 +3183,7 @@ long RealClient::removeAll(bool force) {
 
 std::vector<tl::expected<void, ErrorCode>> RealClient::batchRemove_internal(
     const std::vector<std::string> &keys, bool force) {
+    MC_DUMMY_TENANT_SCOPE();
     if (!client_) {
         LOG(ERROR) << "Client is not initialized";
         return std::vector<tl::expected<void, ErrorCode>>(
@@ -3177,6 +3210,7 @@ std::vector<int> RealClient::batchRemove(const std::vector<std::string> &keys,
 
 tl::expected<bool, ErrorCode> RealClient::isExist_internal(
     const std::string &key) {
+    MC_DUMMY_TENANT_SCOPE();
     if (!client_) {
         LOG(ERROR) << "Client is not initialized";
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
@@ -3312,6 +3346,7 @@ WeightRpcResult<void> RealClient::release_weight_revision_lease(
 
 tl::expected<int64_t, ErrorCode> RealClient::getSize_internal(
     const std::string &key) {
+    MC_DUMMY_TENANT_SCOPE();
     if (!client_) {
         LOG(ERROR) << "Client is not initialized";
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
@@ -4330,6 +4365,7 @@ tl::expected<void, ErrorCode> RealClient::release_hot_cache_checked(
 tl::expected<std::tuple<uint64_t, size_t>, ErrorCode>
 RealClient::acquire_buffer_dummy(const std::string &key,
                                  const UUID &client_id) {
+    MC_DUMMY_TENANT_SCOPE();
     std::unique_lock<std::shared_mutex> lock(dummy_client_mutex_);
     auto it = shm_contexts_.find(client_id);
     if (it == shm_contexts_.end()) {
@@ -4458,6 +4494,7 @@ tl::expected<void, ErrorCode> RealClient::batch_release_hot_cache(
 std::vector<tl::expected<std::tuple<uint64_t, size_t>, ErrorCode>>
 RealClient::batch_acquire_buffer_dummy(const std::vector<std::string> &keys,
                                        const UUID &client_id) {
+    MC_DUMMY_TENANT_SCOPE();
     std::vector<tl::expected<std::tuple<uint64_t, size_t>, ErrorCode>> results(
         keys.size(), tl::make_unexpected(ErrorCode::INTERNAL_ERROR));
 
@@ -5836,6 +5873,7 @@ RealClient::batch_put_from_dummy_helper(
     const std::vector<uint64_t> &dummy_buffers,
     const std::vector<size_t> &sizes, const ReplicateConfig &config,
     int32_t device_id, const UUID &client_id) {
+    MC_DUMMY_TENANT_SCOPE();
     // Set the device context for the current thread
 #ifdef USE_ASCEND_DIRECT
     if (!ContextManager::getInstance().setCurrentContextByPhysicalId(
@@ -6013,6 +6051,7 @@ int RealClient::upsert(const std::string &key, std::span<const char> value,
 tl::expected<void, ErrorCode> RealClient::upsert_dummy_helper(
     const std::string &key, std::span<const char> value,
     const ReplicateConfig &config, const UUID &client_id) {
+    MC_DUMMY_TENANT_SCOPE();
     std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
     auto it = shm_contexts_.find(client_id);
     if (it == shm_contexts_.end()) {
@@ -6122,6 +6161,7 @@ std::vector<int> RealClient::batch_upsert_from(
 tl::expected<void, ErrorCode> RealClient::upsert_from_dummy_helper(
     const std::string &key, uint64_t dummy_buffer, size_t size,
     const ReplicateConfig &config, const UUID &client_id) {
+    MC_DUMMY_TENANT_SCOPE();
     std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
     auto it = shm_contexts_.find(client_id);
     if (it == shm_contexts_.end()) {
@@ -6149,6 +6189,7 @@ RealClient::batch_upsert_from_dummy_helper(
     const std::vector<uint64_t> &dummy_buffers,
     const std::vector<size_t> &sizes, const ReplicateConfig &config,
     const UUID &client_id) {
+    MC_DUMMY_TENANT_SCOPE();
     std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
     auto it = shm_contexts_.find(client_id);
     if (it == shm_contexts_.end()) {
@@ -6255,6 +6296,7 @@ int RealClient::upsert_parts(const std::string &key,
 tl::expected<void, ErrorCode> RealClient::upsert_parts_dummy_helper(
     const std::string &key, std::vector<std::span<const char>> values,
     const ReplicateConfig &config, const UUID &client_id) {
+    MC_DUMMY_TENANT_SCOPE();
     std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
     auto it = shm_contexts_.find(client_id);
     if (it == shm_contexts_.end()) {
@@ -6342,6 +6384,7 @@ tl::expected<void, ErrorCode> RealClient::upsert_batch_dummy_helper(
     const std::vector<std::string> &keys,
     const std::vector<std::span<const char>> &values,
     const ReplicateConfig &config, const UUID &client_id) {
+    MC_DUMMY_TENANT_SCOPE();
     std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
     auto it = shm_contexts_.find(client_id);
     if (it == shm_contexts_.end()) {
@@ -6409,6 +6452,13 @@ RealClient::batch_get_into_dummy_helper(
     // The read below runs on another pool, which stopping the RPC server does
     // not drain: hold an admission ticket until it is done with client_.
     auto ticket = AdmitPostedRpc();
+    // A coroutine handler: coro_rpc sets no thread-local context for it, so
+    // read the caller's tenant from the coroutine's own context, and open the
+    // scope on the worker thread the read runs on.
+    std::string dummy_tenant;
+    if (auto *ctx = co_await coro_rpc::get_context_in_coro()) {
+        dummy_tenant = std::string(ctx->get_request_attachment());
+    }
     if (!ticket) {
         co_return std::vector<tl::expected<int64_t, ErrorCode>>(
             keys.size(),
@@ -6447,6 +6497,7 @@ RealClient::batch_get_into_dummy_helper(
         std::vector<void *> buffers;
         std::shared_ptr<std::shared_lock<std::shared_mutex>> lock;
         int32_t device_id;
+        std::string tenant;
     };
     auto state = std::make_unique<CallState>();
     state->keys = keys;
@@ -6454,9 +6505,11 @@ RealClient::batch_get_into_dummy_helper(
     state->buffers = std::move(buffers_result.value());
     state->lock = std::move(lock);
     state->device_id = device_id;
+    state->tenant = std::move(dummy_tenant);
 
     auto *s = state.get();
     auto try_result = co_await coro_io::post([this, s]() {
+        ScopedTenantOverride tenant_scope(s->tenant);
 #ifdef USE_ASCEND_DIRECT
         auto context_result =
             set_context_if_needed(protocol, s->device_id, "batch_get worker");
@@ -6476,6 +6529,7 @@ RealClient::batch_put_from_multi_buffers_dummy_helper(
     const std::vector<std::vector<uint64_t>> &dummy_all_buffers,
     const std::vector<std::vector<size_t>> &all_sizes,
     const ReplicateConfig &config, int32_t device_id, const UUID &client_id) {
+    MC_DUMMY_TENANT_SCOPE();
 #ifdef USE_ASCEND_DIRECT
     if (!ContextManager::getInstance().setCurrentContextByPhysicalId(
             device_id)) {
@@ -6509,6 +6563,7 @@ std::vector<tl::expected<void, ErrorCode>>
 RealClient::batch_put_from_cuda_ipc_dummy_helper(
     const std::vector<CudaIpcWriteRequest> &requests,
     const ReplicateConfig &config, const UUID &client_id) {
+    MC_DUMMY_TENANT_SCOPE();
     return batch_write_from_cuda_ipc_dummy_helper(requests, config, client_id,
                                                   false);
 }
@@ -6517,6 +6572,7 @@ std::vector<tl::expected<void, ErrorCode>>
 RealClient::batch_upsert_from_cuda_ipc_dummy_helper(
     const std::vector<CudaIpcWriteRequest> &requests,
     const ReplicateConfig &config, const UUID &client_id) {
+    MC_DUMMY_TENANT_SCOPE();
     return batch_write_from_cuda_ipc_dummy_helper(requests, config, client_id,
                                                   true);
 }
@@ -6597,6 +6653,7 @@ RealClient::batch_write_from_cuda_ipc_dummy_helper(
 std::vector<tl::expected<int64_t, ErrorCode>>
 RealClient::batch_get_into_cuda_ipc_dummy_helper(
     const std::vector<CudaIpcReadRequest> &requests, const UUID &client_id) {
+    MC_DUMMY_TENANT_SCOPE();
     {
         std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
         if (shm_contexts_.find(client_id) == shm_contexts_.end()) {
@@ -6634,6 +6691,7 @@ RealClient::batch_upsert_from_multi_buffers_dummy_helper(
     const std::vector<std::vector<uint64_t>> &dummy_all_buffers,
     const std::vector<std::vector<size_t>> &all_sizes,
     const ReplicateConfig &config, int32_t device_id, const UUID &client_id) {
+    MC_DUMMY_TENANT_SCOPE();
 #ifdef USE_ASCEND_DIRECT
     if (!ContextManager::getInstance().setCurrentContextByPhysicalId(
             device_id)) {
@@ -6669,6 +6727,7 @@ RealClient::batch_get_into_multi_buffers_dummy_helper(
     const std::vector<std::vector<uint64_t>> &dummy_all_buffers,
     const std::vector<std::vector<size_t>> &all_sizes,
     bool prefer_alloc_in_same_node, int32_t device_id, const UUID &client_id) {
+    MC_DUMMY_TENANT_SCOPE();
 #ifdef USE_ASCEND_DIRECT
     if (!ContextManager::getInstance().setCurrentContextByPhysicalId(
             device_id)) {
@@ -6703,6 +6762,7 @@ tl::expected<int64_t, ErrorCode> RealClient::get_into_range_shm_helper(
     const std::string &key, uint64_t dummy_buffer, size_t dst_offset,
     size_t src_offset, size_t size, bool size_is_buffer_capacity,
     bool verify_checksum, const UUID &client_id) {
+    MC_DUMMY_TENANT_SCOPE();
     std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
     auto it = shm_contexts_.find(client_id);
     if (it == shm_contexts_.end()) {
@@ -6735,6 +6795,7 @@ RealClient::get_into_ranges_shm_helper(
     const std::map<std::string, CachedQueryResultResponse>
         &cached_query_results,
     int32_t device_id, const UUID &client_id) {
+    MC_DUMMY_TENANT_SCOPE();
     return get_into_ranges_shm_helper_impl(
         dummy_buffers, std::vector<size_t>(dummy_buffers.size()), nullptr,
         all_keys, all_dst_offsets, all_src_offsets, all_sizes,
@@ -6752,6 +6813,7 @@ RealClient::get_into_ranges_staged_shm_helper(
     const std::map<std::string, CachedQueryResultResponse>
         &cached_query_results,
     int32_t device_id, const UUID &client_id) {
+    MC_DUMMY_TENANT_SCOPE();
     return get_into_ranges_shm_helper_impl(
         dummy_buffers, dummy_buffer_sizes, &dummy_buffer_sizes, all_keys,
         all_dst_offsets, all_src_offsets, all_sizes, cached_query_results,
@@ -7238,6 +7300,7 @@ RealClient::batch_get_into_internal(
 
 std::vector<tl::expected<bool, ErrorCode>> RealClient::batchIsExist_internal(
     const std::vector<std::string> &keys) {
+    MC_DUMMY_TENANT_SCOPE();
     if (!client_) {
         LOG(ERROR) << "Client is not initialized";
         return std::vector<tl::expected<bool, ErrorCode>>(
@@ -7255,6 +7318,7 @@ std::vector<tl::expected<bool, ErrorCode>> RealClient::batchIsExist_internal(
 
 tl::expected<bool, ErrorCode> RealClient::probeKey_internal(
     const std::string &key) {
+    MC_DUMMY_TENANT_SCOPE();
     if (!client_) {
         LOG(ERROR) << "Client is not initialized";
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
@@ -7264,6 +7328,7 @@ tl::expected<bool, ErrorCode> RealClient::probeKey_internal(
 
 std::vector<tl::expected<bool, ErrorCode>> RealClient::batchProbeKey_internal(
     const std::vector<std::string> &keys, const GrantLeasePolicy &policy) {
+    MC_DUMMY_TENANT_SCOPE();
     if (!client_) {
         LOG(ERROR) << "Client is not initialized";
         return std::vector<tl::expected<bool, ErrorCode>>(
@@ -9109,6 +9174,35 @@ tl::expected<uint64_t, ErrorCode> RealClient::get_instance_id_internal() {
     return instance_id_;
 }
 
+tl::expected<void, ErrorCode> RealClient::validate_dummy_tenant_internal(
+    const UUID &client_id) {
+    const std::string tenant = DummyRequestTenant();
+    if (tenant.empty()) return {};
+    if (!TenantId(tenant).IsValid()) {
+        LOG(ERROR) << "client_id=" << client_id
+                   << ", error=invalid_dummy_tenant, tenant=" << tenant;
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
+    if (!client_) {
+        LOG(ERROR) << "client_id=" << client_id << ", error=client_not_ready";
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    if (tenant != client_->tenant_id() && client_->GetHotCache()) {
+        LOG(ERROR) << "client_id=" << client_id
+                   << ", error=dummy_tenant_with_hot_cache, tenant=" << tenant
+                   << ", owner_tenant=" << client_->tenant_id()
+                   << ": the local hot cache is keyed by raw key and would "
+                      "serve one tenant's objects to another; disable it "
+                      "(MC_STORE_LOCAL_HOT_CACHE_SIZE=0) to serve dummies of "
+                      "other tenants";
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    LOG(INFO) << "client_id=" << client_id << " runs as tenant " << tenant
+              << " (owner tenant " << client_->tenant_id() << ")";
+    return {};
+}
+
 tl::expected<PingResponse, ErrorCode> RealClient::ping(const UUID &client_id) {
     std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
 
@@ -9416,6 +9510,7 @@ void RealClient::handle_ipc_shm_fd_request(UdsConnection &connection,
 
 std::vector<Replica::Descriptor> RealClient::get_replica_desc(
     const std::string &key) {
+    MC_DUMMY_TENANT_SCOPE();
     auto query_result = client_->Query(key);
     if (!query_result) {
         std::vector<Replica::Descriptor> replica_list = {};
@@ -9438,6 +9533,7 @@ std::vector<Replica::Descriptor> RealClient::get_replica_desc(
 
 std::map<std::string, std::vector<Replica::Descriptor>>
 RealClient::batch_get_replica_desc(const std::vector<std::string> &keys) {
+    MC_DUMMY_TENANT_SCOPE();
     auto query_results = client_->BatchQuery(keys);
     std::map<std::string, std::vector<Replica::Descriptor>> replica_map;
     if (query_results.size() != keys.size()) {
@@ -9460,6 +9556,7 @@ RealClient::batch_get_replica_desc(const std::vector<std::string> &keys) {
 
 std::vector<CachedQueryResultResponse> RealClient::batch_get_query_results(
     const std::vector<std::string> &keys) {
+    MC_DUMMY_TENANT_SCOPE();
     if (!client_) {
         LOG(ERROR) << "batch_get_query_results: client not initialized";
         return std::vector<CachedQueryResultResponse>(
@@ -9501,12 +9598,14 @@ std::vector<std::string> RealClient::batch_replica_clear(
 
 tl::expected<UUID, ErrorCode> RealClient::create_copy_task(
     const std::string &key, const std::vector<std::string> &targets) {
+    MC_DUMMY_TENANT_SCOPE();
     return client_->CreateCopyTask(key, targets);
 }
 
 tl::expected<UUID, ErrorCode> RealClient::create_move_task(
     const std::string &key, const std::string &source,
     const std::string &target) {
+    MC_DUMMY_TENANT_SCOPE();
     return client_->CreateMoveTask(key, source, target);
 }
 

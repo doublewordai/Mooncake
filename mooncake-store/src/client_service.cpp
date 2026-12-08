@@ -4862,9 +4862,14 @@ void Client::PutToLocalFile(const std::string& key,
         }
     }
 
-    // Async StoreObject + PutEnd (unchanged from original)
+    // Async StoreObject + PutEnd (unchanged from original). The master calls
+    // run on a pool thread: carry the caller's tenant override (a dummy's
+    // tenant on a pool owner) so they land in the same tenant as PutStart.
     write_thread_pool_.enqueue([this, backend = storage_backend_, key,
-                                value = std::move(value), path] {
+                                value = std::move(value), path,
+                                scoped_tenant =
+                                    ScopedTenantOverride::CurrentOrEmpty()] {
+        ScopedTenantOverride tenant_scope(scoped_tenant);
         ReplicaType replica_type = ReplicaType::DISK;
         // Store the object
         auto store_result = backend->StoreObject(

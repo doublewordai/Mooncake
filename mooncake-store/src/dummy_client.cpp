@@ -22,6 +22,7 @@
 #include "common/scoped_vlog_timer.h"
 #include "rpc_types.h"
 #include "types.h"
+#include "tenant_id.h"
 #include "default_config.h"
 #include "config.h"
 #include "device/cuda_ipc_buffer.h"
@@ -160,6 +161,19 @@ std::vector<std::vector<uint64_t>> void_ptr_rows_to_u64_nested(
     return nested;
 }
 
+// Sends one RPC, with the dummy's tenant as the request attachment when it
+// has one: the RealClient runs the call under that tenant. With no tenant the
+// request is exactly what earlier builds sent.
+template <auto ServiceMethod, typename... Args>
+auto send_with_tenant(coro_rpc::coro_rpc_client& client,
+                      const std::string& tenant, Args&&... args) {
+    if (tenant.empty()) {
+        return client.send_request<ServiceMethod>(std::forward<Args>(args)...);
+    }
+    return client.send_request_with_attachment<ServiceMethod>(
+        std::string_view(tenant), std::forward<Args>(args)...);
+}
+
 // Whether the last invoke_rpc on this thread failed because the RealClient
 // has no handler for the method (an older build), as opposed to a transport
 // or call failure.
@@ -186,15 +200,19 @@ constexpr bool can_invoke_when_disconnected() {
            std::is_same_v<Method,
                           std::remove_reference_t<
                               decltype(&RealClient::unmap_shm_internal)>> ||
-           std::is_same_v<Method,
-                          std::remove_reference_t<decltype(
-                              &RealClient::ascend_unmap_shm_internal)>> ||
+           std::is_same_v<
+               Method, std::remove_reference_t<
+                           decltype(&RealClient::ascend_unmap_shm_internal)>> ||
            std::is_same_v<Method,
                           std::remove_reference_t<
                               decltype(&RealClient::ascend_shm_internal)>> ||
-           std::is_same_v<Method,
-                          std::remove_reference_t<
-                              decltype(&RealClient::ascend_ipc_shm_internal)>>;
+           std::is_same_v<
+               Method, std::remove_reference_t<
+                           decltype(&RealClient::ascend_ipc_shm_internal)>> ||
+           std::is_same_v<
+               Method,
+               std::remove_reference_t<
+                   decltype(&RealClient::validate_dummy_tenant_internal)>>;
 }
 
 template <auto ServiceMethod, typename ReturnType, typename... Args>
@@ -225,8 +243,8 @@ tl::expected<ReturnType, ErrorCode> DummyClient::invoke_rpc(Args&&... args) {
             auto ret = co_await pool->send_request(
                 [&](coro_io::client_reuse_hint,
                     coro_rpc::coro_rpc_client& client) {
-                    return client.send_request<ServiceMethod>(
-                        std::forward<Args>(args)...);
+                    return send_with_tenant<ServiceMethod>(
+                        client, tenant_id_, std::forward<Args>(args)...);
                 });
             if (!ret.has_value()) {
                 LOG(ERROR) << "Dummy Client not available";
@@ -279,8 +297,8 @@ std::vector<tl::expected<ResultType, ErrorCode>> DummyClient::invoke_batch_rpc(
             auto ret = co_await pool->send_request(
                 [&](coro_io::client_reuse_hint,
                     coro_rpc::coro_rpc_client& client) {
-                    return client.send_request<ServiceMethod>(
-                        std::forward<Args>(args)...);
+                    return send_with_tenant<ServiceMethod>(
+                        client, tenant_id_, std::forward<Args>(args)...);
                 });
             if (!ret.has_value()) {
                 LOG(ERROR) << "Dummy Client not available";
@@ -630,12 +648,24 @@ void DummyClient::release_process_slot() {
 
 int DummyClient::setup_dummy(size_t mem_pool_size, size_t local_buffer_size,
                              const std::string& server_address,
-                             const std::string& ipc_socket_path) {
+                             const std::string& ipc_socket_path,
+                             const std::string& tenant_id) {
+    // "default" is what an unset tenant means everywhere: the RealClient's
+    // own, with requests exactly as before.
+    std::string tenant =
+        tenant_id == TenantId::kDefaultValue ? std::string() : tenant_id;
+    if (!tenant.empty() && !TenantId(tenant).IsValid()) {
+        LOG(ERROR) << "Invalid tenant_id '" << tenant
+                   << "': must be non-empty printable ASCII not starting "
+                      "with '_'";
+        return -1;
+    }
     if (!claim_process_slot()) {
         LOG(ERROR) << "Another DummyClient is already set up in this process; "
                       "only one is supported (tear it down first)";
         return -1;
     }
+    tenant_id_ = std::move(tenant);
     int rc = setup_dummy_impl(mem_pool_size, local_buffer_size, server_address,
                               ipc_socket_path);
     if (rc != 0) release_process_slot();
@@ -670,6 +700,7 @@ int DummyClient::setup_dummy_impl(size_t mem_pool_size,
         return -1;
     }
     session_established_.store(true);
+    if (!owner_accepts_tenant()) return -1;
     const auto instance = probe_real_instance_id();
     if (instance.kind == InstanceIdProbe::Kind::kId) {
         real_instance_id_.store(instance.id);
@@ -2418,6 +2449,28 @@ DummyClient::InstanceIdProbe DummyClient::probe_real_instance_id() {
     return {InstanceIdProbe::Kind::kUnavailable, 0};
 }
 
+bool DummyClient::owner_accepts_tenant() {
+    if (tenant_id_.empty()) return true;
+    auto accepted =
+        invoke_rpc<&RealClient::validate_dummy_tenant_internal, void>(
+            client_id_);
+    if (accepted.has_value()) {
+        LOG(INFO) << "RealClient runs this dummy's operations as tenant "
+                  << tenant_id_;
+        return true;
+    }
+    if (tls_last_rpc_not_registered) {
+        LOG(ERROR) << "RealClient predates per-dummy tenants and would run "
+                      "this dummy's operations as its own tenant, not "
+                   << tenant_id_ << "; refusing it";
+    } else {
+        LOG(ERROR) << "RealClient refused tenant " << tenant_id_ << ": "
+                   << toString(accepted.error())
+                   << " (see the RealClient's log)";
+    }
+    return false;
+}
+
 std::optional<uint64_t> DummyClient::fetch_real_instance_id() {
     auto probe = probe_real_instance_id();
     if (probe.kind != InstanceIdProbe::Kind::kId) return std::nullopt;
@@ -2442,6 +2495,10 @@ bool DummyClient::reregister_and_restore() {
     // acknowledged by this instance, and it must still answer at the end.
     const auto before = probe_real_instance_id();
     if (before.kind == InstanceIdProbe::Kind::kUnavailable) return false;
+    // A replacement RealClient must honor this dummy's tenant too (it may be
+    // an older build, or have a hot cache): until one does, stay
+    // disconnected rather than write as the owner's tenant.
+    if (!owner_accepts_tenant()) return false;
     const bool have_ids = before.kind == InstanceIdProbe::Kind::kId;
     const uint64_t expected = have_ids ? before.id : 0;
     real_instance_id_.store(expected);

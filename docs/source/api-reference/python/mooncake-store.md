@@ -1227,7 +1227,7 @@ hosts with RDMA HCAs to select MNNVL instead of RDMA.
 Initialize the store with a dummy client for testing purposes.
 
 ```python
-def setup_dummy(self, mem_pool_size: int, local_buffer_size: int, server_address: str, ipc_socket_path: str = "") -> int
+def setup_dummy(self, mem_pool_size: int, local_buffer_size: int, server_address: str, ipc_socket_path: str = "", tenant_id: str = "") -> int
 ```
 
 **Parameters:**
@@ -1240,6 +1240,11 @@ def setup_dummy(self, mem_pool_size: int, local_buffer_size: int, server_address
   `@mooncake_client_<port>.sock`. It must match the real client's
   `--ipc_socket_path`; see
   [IPC socket for dummy clients](../../deployment/mooncake-store-deployment-guide.md#ipc-socket-for-dummy-clients).
+- `tenant_id` (str): Tenant that this client's operations run under on the real
+  client, for example a tenant registered with a strict multi-tenant master.
+  Defaults to `""`, which uses the `MOONCAKE_TENANT_ID` environment variable if
+  set, and otherwise the real client's own tenant. See
+  [Tenants for dummy clients](../../deployment/mooncake-store-deployment-guide.md#tenants-for-dummy-clients).
 
 **Returns:**
 - `int`: Status code (0 = success, non-zero = error code)

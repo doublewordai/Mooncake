@@ -86,6 +86,7 @@ jobs:
         cmake --build build --parallel 2 --target \
           dummy_client_restart_test uds_transport_test \
           dummy_client_get_buffer_test dummy_client_probe_key_test \
+          dummy_client_tenant_test \
           tcp_cuda_staging_test tcp_transport_test \
           mooncake_client mooncake_master
       shell: bash
@@ -100,5 +101,5 @@ jobs:
         MC_METADATA_SERVER: http://127.0.0.1:8080/metadata
       run: |
         ctest --test-dir build --output-on-failure --no-tests=error -R \
-          '^(dummy_client_restart_test|uds_transport_test|dummy_client_get_buffer_test|dummy_client_probe_key_test|dummy_client_object_checksum_test|tcp_cuda_staging_test|tcp_transport_test)$'
+          '^(dummy_client_restart_test|uds_transport_test|dummy_client_get_buffer_test|dummy_client_probe_key_test|dummy_client_object_checksum_test|dummy_client_tenant_test|tcp_cuda_staging_test|tcp_transport_test)$'
       shell: bash

@@ -54,9 +54,9 @@ class RealClientService {
         size_t threads = 1;
         uint16_t port = 0;
         std::string address = "0.0.0.0";
-        // Bound on step 2; teardown proceeds (and logs) after it. Kept well
-        // inside a 30 s Kubernetes terminationGracePeriodSeconds, which must
-        // also cover steps 3 and 4. See DrainTimeoutFromEnv().
+        // Bound on step 2; teardown proceeds (and logs) after it. Teardown
+        // (step 4) can wait up to another 30 s on the same posted work, so
+        // the grace period must cover both. See DrainTimeoutFromEnv().
         std::chrono::milliseconds drain_timeout = kDefaultDrainTimeout;
         // Register RegisterClientRpcService's handlers. Tests may register
         // their own on server() instead or in addition.

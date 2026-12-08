@@ -1422,7 +1422,10 @@ write, give each dummy client its own registered tenant instead: pass
 the argument is empty. The real client then runs every operation of that dummy
 client (puts, reads, existence checks, removes, single and batch) under its
 tenant: admitted, scoped and charged as that tenant. Dummy clients of
-different tenants can share one real client and do not see each other's keys.
+different tenants can share one real client; with `--enable_multi_tenants=true`
+they do not see each other's keys. Without it the master keeps a single
+namespace, so a dummy's tenant does not isolate its keys. With `root_fs_dir`
+set, the master's shared-filesystem (DISK) replicas are not tenant-scoped.
 
 ```bash
 # Dummy client pod of a model whose tenant is registered with the master
@@ -1440,8 +1443,10 @@ tenant's objects to another.
 **Shutdown:** on SIGTERM or SIGINT the real client stops admitting new work,
 waits for admitted work to finish, then stops its RPC server and tears down.
 The wait is bounded by `MC_SHUTDOWN_DRAIN_TIMEOUT_S` (whole seconds, default
-15), so that with the teardown it fits in the default 30 second Kubernetes
-`terminationGracePeriodSeconds`.
+15). Teardown can then wait up to another 30 seconds for posted reads that
+are still running, so a stuck shutdown can take about 45 seconds. Set
+`terminationGracePeriodSeconds` above that, plus any preStop time; the store's
+75 second grace period covers it.
 
 `mooncake_client --version` prints the release version plus the short git hash,
 and the same value is logged at startup.

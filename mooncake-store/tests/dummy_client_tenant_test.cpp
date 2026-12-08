@@ -262,29 +262,32 @@ class DummyClientTenantTest : public ::testing::Test {
         return "http://127.0.0.1:" + std::to_string(metrics_port_) + path;
     }
 
-    void StartMaster() {
+    // offload: --enable_offload (SSD offload of every put); quota per tenant.
+    void StartMaster(bool offload = false, size_t quota = 32 * kMB) {
         const fs::path policy = work_dir_ / "tenants.yaml";
         {
             // tenant-a and tenant-b are registered; "default" (the owner's
             // own tenant) and anything else are not.
             std::ofstream out(policy);
             out << "version: 1\n\ntenants:\n"
-                << "  - name: \"" << kTenantA << "\"\n    quota: " << 32 * kMB
+                << "  - name: \"" << kTenantA << "\"\n    quota: " << quota
                 << "\n"
-                << "  - name: \"" << kTenantB << "\"\n    quota: " << 32 * kMB
+                << "  - name: \"" << kTenantB << "\"\n    quota: " << quota
                 << "\n";
         }
         master_port_ = getFreeTcpPort();
         metrics_port_ = getFreeTcpPort();
-        ASSERT_TRUE(master_.Start(
-            {master_bin_, "--rpc_port=" + std::to_string(master_port_),
-             "--metrics_port=" + std::to_string(metrics_port_),
-             "--enable_http_metadata_server=false",
-             "--enable_multi_tenants=true",
-             "--tenant_quota_connector_type=file",
-             "--tenant_quota_connector_uri=" + policy.string(),
-             "--logtostderr=1"},
-            work_dir_ / "master.log", {}));
+        std::vector<std::string> argv = {
+            master_bin_,
+            "--rpc_port=" + std::to_string(master_port_),
+            "--metrics_port=" + std::to_string(metrics_port_),
+            "--enable_http_metadata_server=false",
+            "--enable_multi_tenants=true",
+            "--tenant_quota_connector_type=file",
+            "--tenant_quota_connector_uri=" + policy.string(),
+            "--logtostderr=1"};
+        if (offload) argv.push_back("--enable_offload=true");
+        ASSERT_TRUE(master_.Start(argv, work_dir_ / "master.log", {}));
         ASSERT_TRUE(WaitFor(
             [&] { return httpGet(AdminUrl("/get_all_segments")).has_value(); },
             20))
@@ -295,20 +298,30 @@ class DummyClientTenantTest : public ::testing::Test {
     // The owner's own tenant stays "default", which the master never
     // registered.
     void StartOwner(
-        const std::vector<std::pair<std::string, std::string>> &env = {}) {
+        const std::vector<std::pair<std::string, std::string>> &env = {},
+        const std::vector<std::string> &extra_args = {},
+        const std::string &segment_size = "64MB") {
         if (rpc_port_ == 0) {
             rpc_port_ = getFreeTcpPort();
             te_port_ = getFreeTcpPort();
         }
         const std::string segment = "127.0.0.1:" + std::to_string(te_port_);
+        std::vector<std::string> argv = {
+            client_bin_,
+            "--host=" + segment,
+            "--metadata_server=P2PHANDSHAKE",
+            "--master_server_address=127.0.0.1:" + std::to_string(master_port_),
+            "--protocol=tcp",
+            "--port=" + std::to_string(rpc_port_),
+            "--global_segment_size=" + segment_size,
+            "--local_buffer_size=16MB",
+            "--threads=4",
+            "--ipc_socket_path=" + socket_path_.string(),
+            "--ipc_socket_mode=0600",
+            "--logtostderr=1"};
+        argv.insert(argv.end(), extra_args.begin(), extra_args.end());
         ASSERT_TRUE(owner_.Start(
-            {client_bin_, "--host=" + segment, "--metadata_server=P2PHANDSHAKE",
-             "--master_server_address=127.0.0.1:" +
-                 std::to_string(master_port_),
-             "--protocol=tcp", "--port=" + std::to_string(rpc_port_),
-             "--global_segment_size=64MB", "--local_buffer_size=16MB",
-             "--threads=4", "--ipc_socket_path=" + socket_path_.string(),
-             "--ipc_socket_mode=0600", "--logtostderr=1"},
+            argv,
             work_dir_ / ("owner" + std::to_string(owner_starts_++) + ".log"),
             env));
         ASSERT_TRUE(WaitFor(
@@ -557,6 +570,105 @@ TEST_F(DummyClientTenantTest, OwnerWithHotCacheRefusesOtherTenant) {
         << Tail(owner_.Log(), 40);
     // Without a tenant nothing changes.
     EXPECT_EQ(SetupDummy(""), 0);
+}
+
+// Replicas of tenant's key as the master sees them (read-only: no lease, so
+// the probe does not keep the object from being evicted).
+struct ReplicaKinds {
+    bool memory = false;
+    bool local_disk = false;
+};
+std::optional<ReplicaKinds> QueryReplicas(MasterClient &master,
+                                          const std::string &key,
+                                          const std::string &tenant) {
+    auto r = master.GetReplicaListReadOnly(key, tenant);
+    if (!r) return std::nullopt;
+    ReplicaKinds kinds;
+    for (const auto &replica : r->replicas) {
+        if (replica.is_memory_replica()) kinds.memory = true;
+        if (replica.is_local_disk_replica()) kinds.local_disk = true;
+    }
+    return kinds;
+}
+
+// With SSD offload on, a tenant-a object whose memory replica was evicted
+// lives only in the owner's offload files, scoped by tenant-a. Putting the
+// same key again from tenant-a's dummy runs the dangling-replica check
+// against those files: it must probe tenant-a's scope and keep the healthy
+// SSD copy, not probe the owner's "default" scope, find nothing and evict
+// it. Covers the single (put) and batch (batch_put_from) paths.
+TEST_F(DummyClientTenantTest, OffloadedObjectIsNotEvictedOnReput) {
+    constexpr size_t kObj = 1 * kMB;
+    const fs::path ssd = work_dir_ / "ssd";
+    fs::create_directories(ssd);
+    StartMaster(/*offload=*/true, /*quota=*/1024 * kMB);
+    // A small segment, so a few puts push the first objects out of memory.
+    // File-per-key writes each object on the next heartbeat; the default
+    // bucket backend waits to fill a bucket.
+    StartOwner({{"MOONCAKE_OFFLOAD_FILE_STORAGE_PATH", ssd.string()},
+                {"MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR",
+                 "file_per_key_storage_backend"},
+                {"MOONCAKE_OFFLOAD_HEARTBEAT_INTERVAL_SECONDS", "1"}},
+               {"--enable_offload=true"}, "16MB");
+    ASSERT_EQ(SetupDummy(kTenantA), 0) << Tail(owner_.Log(), 40);
+    RegisterBuffer();
+
+    MasterClient master(generate_uuid(), nullptr, kTenantA);
+    ASSERT_EQ(master.Connect("127.0.0.1:" + std::to_string(master_port_)),
+              ErrorCode::OK);
+
+    const std::vector<std::string> keys = {"ssd-single", "ssd-batch"};
+    for (const auto &key : keys) ASSERT_EQ(Put(key, 'a', kObj), 0);
+    // Offloaded to SSD.
+    ASSERT_TRUE(WaitFor(
+        [&] {
+            for (const auto &key : keys) {
+                auto r = QueryReplicas(master, key, kTenantA);
+                if (!r || !r->local_disk) return false;
+            }
+            return true;
+        },
+        60))
+        << "objects were not offloaded; files under " << ssd << ": "
+        << std::distance(fs::recursive_directory_iterator(ssd),
+                         fs::recursive_directory_iterator())
+        << "\nowner:\n"
+        << Tail(owner_.Log(), 40) << "\nmaster:\n"
+        << Tail(master_.Log(), 40);
+
+    // Fill the segment until both have lost their memory replica.
+    int filler = 0;
+    ASSERT_TRUE(WaitFor(
+        [&] {
+            (void)Put("filler-" + std::to_string(filler++), 'f', kObj);
+            for (const auto &key : keys) {
+                auto r = QueryReplicas(master, key, kTenantA);
+                if (!r || r->memory || !r->local_disk) return false;
+            }
+            return true;
+        },
+        120))
+        << "objects never became SSD-only after " << filler << " fillers:\n"
+        << Tail(owner_.Log(), 40);
+
+    // Put both again as tenant-a, with other bytes.
+    EXPECT_EQ(Put("ssd-single", 'z', kObj), 0);
+    char *buf = static_cast<char *>(buffer_);
+    std::memset(buf, 'z', kObj);
+    ReplicateConfig config;
+    config.replica_num = 1;
+    auto rcs = dummy_->batch_put_from({"ssd-batch"}, {buf}, {kObj}, config);
+    ASSERT_EQ(rcs.size(), 1u);
+    EXPECT_EQ(rcs[0], 0);
+
+    // The healthy SSD copies were kept (the put was a no-op), not evicted
+    // and replaced by a new memory replica.
+    for (const auto &key : keys) {
+        auto r = QueryReplicas(master, key, kTenantA);
+        ASSERT_TRUE(r.has_value()) << key;
+        EXPECT_TRUE(r->local_disk) << key << ": SSD copy was evicted";
+        EXPECT_FALSE(r->memory) << key << ": re-put wrote a new replica";
+    }
 }
 
 // --- Units ------------------------------------------------------------------

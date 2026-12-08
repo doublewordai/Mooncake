@@ -1730,6 +1730,10 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
         // Offload storage keys are tenant-scoped (the default tenant
         // included), so probe with the scoped key: a raw object key never
         // hits the scoped index and would report every healthy file gone.
+        // The tenant is resolved when the probe runs, on the put's thread:
+        // a dummy's put carries its tenant there (ScopedTenantOverride), and
+        // probing the owner's scope instead would find nothing and evict the
+        // dummy's healthy SSD copy.
         std::weak_ptr<FileStorage> weak_storage = file_storage_;
         client_->SetLocalDiskProbe(
             [weak_storage,
@@ -1738,8 +1742,9 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
                 if (!storage) {
                     return std::nullopt;
                 }
-                auto exists =
-                    storage->Exists(TenantId(tenant_id).MakeScopedKey(key));
+                const std::string *scoped = ScopedTenantOverride::Current();
+                auto exists = storage->Exists(
+                    TenantId(scoped ? *scoped : tenant_id).MakeScopedKey(key));
                 if (!exists) {
                     return std::nullopt;
                 }

@@ -198,7 +198,8 @@ class RealClient : public PyClient {
 
     int setup_dummy(size_t mem_pool_size, size_t local_buffer_size,
                     const std::string &server_address,
-                    const std::string &ipc_socket_path) {
+                    const std::string &ipc_socket_path,
+                    const std::string &tenant_id = "") {
         // Real client does not support dummy setup
         return -1;
     };
@@ -1052,6 +1053,15 @@ class RealClient : public PyClient {
     // it across pings to notice a restarted RealClient at the same address,
     // even when the restart is faster than one ping interval.
     tl::expected<uint64_t, ErrorCode> get_instance_id_internal();
+
+    // Checks the tenant a DummyClient sends (as the request attachment) before
+    // it relies on it; a dummy set up with a tenant calls this on every
+    // (re)registration and refuses an owner without the handler, which would
+    // run its operations under the owner's tenant instead. INVALID_PARAMS for
+    // a malformed tenant, or for one other than the owner's while the owner
+    // has a local hot cache (keyed by raw key, so shared across tenants).
+    tl::expected<void, ErrorCode> validate_dummy_tenant_internal(
+        const UUID &client_id);
     uint64_t instance_id() const { return instance_id_; }
     // Test only: the instance id this RealClient reports over IPC (with a
     // registration acknowledgement and a hot cache fd) instead of its own;

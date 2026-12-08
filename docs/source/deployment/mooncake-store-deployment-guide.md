@@ -1412,6 +1412,42 @@ with the real client. The socket is created with `--ipc_socket_mode` (default
 `0660`: owner and group only). Mount the socket directory only into pods you
 trust, and run those pods with a user or group that the mode allows.
 
+#### Tenants for dummy clients
+
+By default a dummy client's operations run under the real client's own tenant
+(`--tenant_id`, default `default`). With a strict multi-tenant master
+(`--enable_multi_tenants=true`), where only tenants in the quota policy can
+write, give each dummy client its own registered tenant instead: pass
+`tenant_id` to `setup_dummy`, or set `MOONCAKE_TENANT_ID`, which applies when
+the argument is empty. The real client then runs every operation of that dummy
+client (puts, reads, existence checks, removes, single and batch) under its
+tenant: admitted, scoped and charged as that tenant. Dummy clients of
+different tenants can share one real client; with `--enable_multi_tenants=true`
+they do not see each other's keys. Without it the master keeps a single
+namespace, so a dummy's tenant does not isolate its keys. With `root_fs_dir`
+set, the master's shared-filesystem (DISK) replicas are not tenant-scoped.
+
+```bash
+# Dummy client pod of a model whose tenant is registered with the master
+export MOONCAKE_TENANT_ID=model-a
+```
+
+An empty `tenant_id`, or `default`, keeps the real client's tenant. A dummy
+client with a tenant needs a real client of this version or later: it checks
+on setup, and again after every real client restart, and refuses a real client
+that would ignore the tenant. A real client with a local hot cache
+(`MC_STORE_LOCAL_HOT_CACHE_SIZE`) refuses dummy clients of a tenant other than
+its own, because the hot cache is keyed by key alone and would serve one
+tenant's objects to another.
+
+**Shutdown:** on SIGTERM or SIGINT the real client stops admitting new work,
+waits for admitted work to finish, then stops its RPC server and tears down.
+The wait is bounded by `MC_SHUTDOWN_DRAIN_TIMEOUT_S` (whole seconds, default
+15). Teardown can then wait up to another 30 seconds for posted reads that
+are still running, so a stuck shutdown can take about 45 seconds. Set
+`terminationGracePeriodSeconds` above that, plus any preStop time; the store's
+75 second grace period covers it.
+
 `mooncake_client --version` prints the release version plus the short git hash,
 and the same value is logged at startup.
 

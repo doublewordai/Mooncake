@@ -363,7 +363,8 @@ class PyClient {
 
     virtual int setup_dummy(size_t mem_pool_size, size_t local_buffer_size,
                             const std::string &server_address,
-                            const std::string &ipc_socket_path) = 0;
+                            const std::string &ipc_socket_path,
+                            const std::string &tenant_id = "") = 0;
 
     virtual int initAll(const std::string &protocol,
                         const std::string &device_name,

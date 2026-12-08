@@ -24,6 +24,7 @@
 #include "master_metric_manager.h"
 #include "store_rpc_client_io_context.h"
 #include "task_manager.h"
+#include "tenant_scope.h"
 
 namespace mooncake {
 
@@ -113,7 +114,15 @@ class MasterClient {
 
     void EnableHaConnectionPolicy();
 
-    const std::string& tenant_id() const { return tenant_id_.value(); }
+    // The tenant this thread's operations run under: an active
+    // ScopedTenantOverride's (a pool owner serving a dummy that set its own
+    // tenant), else this client's configured tenant.
+    const std::string& tenant_id() const {
+        if (const std::string* scoped = ScopedTenantOverride::Current()) {
+            return *scoped;
+        }
+        return tenant_id_.value();
+    }
 
     MasterClient(const MasterClient&) = delete;
     MasterClient& operator=(const MasterClient&) = delete;

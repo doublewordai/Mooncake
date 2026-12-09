@@ -23,6 +23,7 @@
 #include <cassert>
 #include <chrono>
 #include <cstddef>
+#include <cstdlib>
 #include <fstream>
 #include <future>
 #include <set>
@@ -942,25 +943,117 @@ int CxiTransport::initializeCxiResources() {
                   << " in topology";
     }
 
+    // Test hook: devices named here fail as if construct() had failed, so the
+    // partial-device paths can be exercised on a healthy node.
+    const std::set<std::string> inject_failed =
+        parseDeviceList(std::getenv("MC_CXI_TEST_FAIL_DEVICES"));
+
+    std::vector<std::string> failed_devices;
+    std::vector<std::shared_ptr<CxiContext>> constructed;
     for (auto& device_name : cxi_devices) {
         auto context = std::make_shared<CxiContext>(*this, device_name);
         auto& config = globalConfig();
-        int ret = context->construct(config.num_cq_per_ctx, config.max_cqe,
-                                     config.max_ep_per_ctx);
+        int ret = inject_failed.count(device_name)
+                      ? ERR_CONTEXT
+                      : context->construct(config.num_cq_per_ctx,
+                                           config.max_cqe,
+                                           config.max_ep_per_ctx);
         if (ret) {
+            failed_devices.push_back(device_name);
             local_topology_->disableDevice(device_name);
             LOG(WARNING) << "CxiTransport: Disable device " << device_name;
         } else {
-            context_list_.push_back(context);
+            constructed.push_back(context);
             LOG(INFO) << "CxiTransport: Initialized CXI device " << device_name;
         }
     }
-    if (context_list_.empty()) {
+    if (constructed.empty()) {
         LOG(ERROR) << "CxiTransport: No available CXI devices";
         return ERR_DEVICE_NOT_FOUND;
     }
 
+    // Refuse to start with a partial device set unless the caller opts in.
+    // Buffers homed on the lost NIC would be served cross-socket through
+    // another one, and a NIC that fails to open usually means the node or job
+    // needs attention. Failing here, before the worker registers for traffic,
+    // keeps it out of the pool (incident 2026-12-09: cxi3 failed fi_domain on
+    // one prefill pod, which then failed KV transfers for three hours).
+    if (!failed_devices.empty() && !allowPartialDevices()) {
+        std::string names;
+        for (const auto& name : failed_devices) {
+            names += (names.empty() ? "" : ",") + name;
+        }
+        LOG(ERROR) << "CxiTransport: " << failed_devices.size() << " of "
+                   << cxi_devices.size()
+                   << " CXI devices failed to initialise (" << names
+                   << "); refusing to start with a partial device set. Set "
+                      "MC_CXI_ALLOW_PARTIAL_DEVICES=1 to run on the rest.";
+        return ERR_DEVICE_NOT_FOUND;
+    }
+
+    // context_list_, BufferDesc::lkey/rkey, SegmentDesc::devices and
+    // topology.selectDevice() must all share one device index. Peers derive
+    // that index by re-resolving our published topology, from which
+    // disableDevice() removed the dropped devices, so they see a compacted
+    // order. Locally, disableDevice() keeps the old indexes. Re-resolve the
+    // local topology the way a peer does, so both sides compute the same
+    // order, and lay out context_list_ in it. Nothing is registered yet, so
+    // no index has been handed out. Before this, a dropped device shifted
+    // later ones: with discovery order cxi3,cxi2,cxi0,cxi1 and cxi3 down,
+    // buffers registered on cxi2 could never be found (incident 2026-12-09).
+    if (!failed_devices.empty() || !non_cxi_devices.empty()) {
+        int ret = local_topology_->parse(local_topology_->toString());
+        if (ret) {
+            LOG(ERROR) << "CxiTransport: cannot re-resolve topology: " << ret;
+            return ret;
+        }
+    }
+    for (const auto& name : local_topology_->getHcaList()) {
+        auto it = std::find_if(
+            constructed.begin(), constructed.end(),
+            [&](const auto& ctx) { return ctx->deviceName() == name; });
+        if (it == constructed.end()) {
+            LOG(ERROR) << "CxiTransport: topology device " << name
+                       << " has no initialised CXI context";
+            context_list_.clear();
+            return ERR_DEVICE_NOT_FOUND;
+        }
+        context_list_.push_back(*it);
+    }
+    if (context_list_.size() != constructed.size()) {
+        LOG(ERROR) << "CxiTransport: topology lists " << context_list_.size()
+                   << " devices but " << constructed.size()
+                   << " CXI contexts are initialised";
+        context_list_.clear();
+        return ERR_DEVICE_NOT_FOUND;
+    }
+    if (!failed_devices.empty()) {
+        LOG(WARNING) << "CxiTransport: MC_CXI_ALLOW_PARTIAL_DEVICES is set; "
+                        "running on "
+                     << context_list_.size() << " of " << cxi_devices.size()
+                     << " CXI devices";
+    }
+
     return 0;
+}
+
+std::set<std::string> CxiTransport::parseDeviceList(const char* list) {
+    std::set<std::string> names;
+    if (!list) return names;
+    std::string s(list);
+    size_t start = 0;
+    while (start <= s.size()) {
+        size_t end = s.find(',', start);
+        if (end == std::string::npos) end = s.size();
+        if (end > start) names.insert(s.substr(start, end - start));
+        start = end + 1;
+    }
+    return names;
+}
+
+bool CxiTransport::allowPartialDevices() {
+    const char* v = std::getenv("MC_CXI_ALLOW_PARTIAL_DEVICES");
+    return v && (std::string(v) == "1" || std::string(v) == "true");
 }
 
 int CxiTransport::startHandshakeDaemon(std::string& local_server_name) {

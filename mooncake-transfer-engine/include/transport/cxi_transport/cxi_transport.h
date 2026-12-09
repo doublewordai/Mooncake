@@ -22,6 +22,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -134,6 +135,13 @@ class CxiTransport : public Transport {
 
    private:
     int initializeCxiResources();
+
+    // Comma-separated device names to a set; empty for null.
+    static std::set<std::string> parseDeviceList(const char* list);
+
+    // MC_CXI_ALLOW_PARTIAL_DEVICES=1 lets the transport start when only some
+    // of its CXI devices initialise. Off by default.
+    static bool allowPartialDevices();
 
     int startHandshakeDaemon(std::string& local_server_name);
 

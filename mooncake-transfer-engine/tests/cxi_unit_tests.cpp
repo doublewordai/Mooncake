@@ -3,7 +3,9 @@
 #include <gtest/gtest.h>
 #include <sys/time.h>
 
+#include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <iomanip>
 #include <memory>
@@ -70,6 +72,110 @@ TEST_F(CxiTransportUnitTest, TestInit) {
     xport = engine->installTransport("cxi", nullptr);
     EXPECT_EQ(xport, nullptr)
         << "installTransport(\"cxi\") should fail for invalid_device";
+}
+
+// Needs a node with at least two CXI devices. One device is made to fail
+// through MC_CXI_TEST_FAIL_DEVICES; the transport must then refuse to start
+// unless MC_CXI_ALLOW_PARTIAL_DEVICES=1.
+TEST_F(CxiTransportUnitTest, TestPartialDeviceSetRefused) {
+    auto make_engine = [&]() {
+        auto engine = std::make_unique<TransferEngine>(false);
+        engine->getLocalTopology()->discover({});
+        auto hp = parseHostNameWithPort(local_server_name_);
+        EXPECT_EQ(engine->init(metadata_server_, local_server_name_,
+                               hp.first.c_str(), hp.second),
+                  0);
+        return engine;
+    };
+
+    std::vector<std::string> cxi;
+    {
+        auto engine = make_engine();
+        for (auto& name : engine->getLocalTopology()->getHcaList())
+            if (name.find("cxi") != std::string::npos) cxi.push_back(name);
+    }
+    if (cxi.size() < 2) GTEST_SKIP() << "needs at least two CXI devices";
+
+    setenv("MC_CXI_TEST_FAIL_DEVICES", cxi.back().c_str(), 1);
+    unsetenv("MC_CXI_ALLOW_PARTIAL_DEVICES");
+    {
+        auto engine = make_engine();
+        EXPECT_EQ(engine->installTransport("cxi", nullptr), nullptr)
+            << "a partial CXI device set must not install";
+    }
+
+    // With the opt-out, the transport runs on the rest, and a buffer homed on
+    // any location (including the one whose NIC failed) must still transfer.
+    // Before the index fix, buffers on the NIC after a dropped one in
+    // discovery order could not be found.
+    setenv("MC_CXI_ALLOW_PARTIAL_DEVICES", "1", 1);
+    {
+        auto engine = make_engine();
+        ASSERT_NE(engine->installTransport("cxi", nullptr), nullptr)
+            << "MC_CXI_ALLOW_PARTIAL_DEVICES=1 must allow a partial set";
+        for (auto& name : engine->getLocalTopology()->getHcaList())
+            EXPECT_NE(name, cxi.back()) << "failed device still in topology";
+
+        std::vector<std::string> locations;
+        for (auto& entry : engine->getLocalTopology()->getMatrix())
+            if (entry.first.rfind("cpu:", 0) == 0)
+                locations.push_back(entry.first);
+        ASSERT_FALSE(locations.empty());
+
+        const size_t kLen = 1 << 20;
+        std::vector<char*> bufs;
+        for (size_t i = 0; i < locations.size(); ++i) {
+            char* b = static_cast<char*>(aligned_alloc(4096, kLen));
+            ASSERT_NE(b, nullptr);
+            memset(b, 0, kLen);
+            ASSERT_EQ(engine->registerLocalMemory(b, kLen, locations[i], true),
+                      0)
+                << "register on " << locations[i];
+            bufs.push_back(b);
+        }
+
+        auto seg = engine->openSegment(local_server_name_);
+        ASSERT_GE(seg, 0);
+        for (size_t src = 0; src < bufs.size(); ++src) {
+            for (size_t dst = 0; dst < bufs.size(); ++dst) {
+                if (src == dst) continue;
+                memset(bufs[src], static_cast<int>(1 + src * 16 + dst), kLen);
+                auto batch = engine->allocateBatchID(1);
+                TransferRequest req;
+                req.opcode = TransferRequest::WRITE;
+                req.source = bufs[src];
+                req.target_id = seg;
+                req.target_offset = reinterpret_cast<uint64_t>(bufs[dst]);
+                req.length = kLen;
+                ASSERT_TRUE(engine->submitTransfer(batch, {req}).ok())
+                    << locations[src] << " -> " << locations[dst];
+                TransferStatus status;
+                auto deadline =
+                    std::chrono::steady_clock::now() + std::chrono::seconds(10);
+                do {
+                    engine->getTransferStatus(batch, 0, status);
+                } while (status.s != TransferStatusEnum::COMPLETED &&
+                         status.s != TransferStatusEnum::FAILED &&
+                         std::chrono::steady_clock::now() < deadline);
+                EXPECT_EQ(status.s, TransferStatusEnum::COMPLETED)
+                    << locations[src] << " -> " << locations[dst];
+                EXPECT_EQ(bufs[dst][kLen - 1], bufs[src][0]);
+                engine->freeBatchID(batch);
+            }
+        }
+        for (auto* b : bufs) {
+            engine->unregisterLocalMemory(b);
+            free(b);
+        }
+    }
+
+    unsetenv("MC_CXI_TEST_FAIL_DEVICES");
+    unsetenv("MC_CXI_ALLOW_PARTIAL_DEVICES");
+    {
+        auto engine = make_engine();
+        EXPECT_NE(engine->installTransport("cxi", nullptr), nullptr)
+            << "the full device set must install";
+    }
 }
 
 TEST_F(CxiTransportUnitTest, TestAllocate) {

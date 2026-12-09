@@ -2412,6 +2412,16 @@ class MasterService {
     // Standby-restored memory endpoints remain unreadable until the owning
     // Client has successfully remounted them.
     std::unordered_set<std::string> invalid_replica_endpoints_;
+    // Deadline by which each restored endpoint must remount; past it the
+    // segment is treated as gone and its objects are swept.
+    std::unordered_map<std::string, std::chrono::steady_clock::time_point>
+        invalid_endpoint_deadlines_;
+    // Earliest pending remount deadline (steady_clock ns since epoch), 0 when
+    // none: lets the monitor loop skip the locks outside a takeover window.
+    std::atomic<int64_t> next_remount_deadline_ns_{0};
+    void ExpireAbandonedRemounts();
+    // Caller holds master_state_mutex_.
+    void PublishSegmentsAwaitingRemountLocked() const;
 
     // Keep DummyBufferAllocator alive after standby restore.
     // Key: transport_endpoint, Value: allocator.

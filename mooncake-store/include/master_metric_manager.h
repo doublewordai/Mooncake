@@ -145,6 +145,8 @@ class MasterMetricManager {
     int64_t get_soft_pin_key_count();
 
     // Cluster Metrics
+    void set_segments_awaiting_remount(int64_t val);
+    int64_t get_segments_awaiting_remount();
     void inc_active_clients(int64_t val = 1);
     void dec_active_clients(int64_t val = 1);
     int64_t get_active_clients();
@@ -617,6 +619,7 @@ class MasterMetricManager {
 
     // Cluster Metrics
     ylt::metric::gauge_t active_clients_;
+    ylt::metric::gauge_t segments_awaiting_remount_;
     ylt::metric::gauge_t client_liveness_active_clients_;
     ylt::metric::gauge_t client_liveness_suspected_clients_;
     ylt::metric::gauge_t client_liveness_offline_clients_;

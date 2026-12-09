@@ -58,6 +58,9 @@ class MasterServiceTestPeer {
 
     void RunDfsEvictionForTesting();
 
+    // One pass of the standby remount deadline, without the monitor thread.
+    void ExpireAbandonedRemountsForTesting() { service_.ExpireAbandonedRemounts(); }
+
     // Drive one tenant watermark eviction pass without the periodic worker.
     void RunTenantEvictForTesting();
 

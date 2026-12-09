@@ -397,7 +397,7 @@ if(USE_CXI)
                                                  gtest_main)
   target_link_libraries(cxi_unit_tests PUBLIC transfer_engine gtest gtest_main)
   add_test(NAME cxi_transport_test COMMAND cxi_transport_test)
-  add_test(NAME cxi_unit_tests COMMAND cxi_unit_test)
+  add_test(NAME cxi_unit_tests COMMAND cxi_unit_tests)
 endif()
 
 # UB transport test with URMA endpoint and mock support

@@ -992,21 +992,24 @@ int CxiTransport::initializeCxiResources() {
     }
 
     // context_list_, BufferDesc::lkey/rkey, SegmentDesc::devices and
-    // topology.selectDevice() must all share one device index. Peers derive
-    // that index by re-resolving our published topology, from which
-    // disableDevice() removed the dropped devices, so they see a compacted
-    // order. Locally, disableDevice() keeps the old indexes. Re-resolve the
-    // local topology the way a peer does, so both sides compute the same
-    // order, and lay out context_list_ in it. Nothing is registered yet, so
+    // topology.selectDevice() must all share one device index, and peers must
+    // compute the same one. A peer derives it by parsing our published
+    // topology into a fresh Topology, so do exactly that here and adopt the
+    // result: the index order follows the matrix's iteration order, which is
+    // only guaranteed to match a peer's for a map built the same way.
+    // disableDevice() above removed dropped devices from the matrix, so the
+    // new order is compacted, as the peer's is. Nothing is registered yet, so
     // no index has been handed out. Before this, a dropped device shifted
     // later ones: with discovery order cxi3,cxi2,cxi0,cxi1 and cxi3 down,
     // buffers registered on cxi2 could never be found (incident 2026-12-09).
-    if (!failed_devices.empty() || !non_cxi_devices.empty()) {
-        int ret = local_topology_->parse(local_topology_->toString());
+    {
+        Topology peer_view;
+        int ret = peer_view.parse(local_topology_->toString());
         if (ret) {
             LOG(ERROR) << "CxiTransport: cannot re-resolve topology: " << ret;
             return ret;
         }
+        *local_topology_ = std::move(peer_view);
     }
     for (const auto& name : local_topology_->getHcaList()) {
         auto it = std::find_if(

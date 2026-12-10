@@ -306,3 +306,67 @@ TEST(PrefaultTest, NullOrEmptyMappingIsANoOp) {
     int stack_value = 0;
     EXPECT_EQ(prefault_anonymous_mapping(&stack_value, 0).bytes, 0u);
 }
+
+TEST(PrefaultTest, FastChunksDoNotTriggerNoHugePageFallback) {
+    const size_t size = 64ull << 20;
+    void* ptr = mmap(nullptr, size, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    ASSERT_NE(ptr, MAP_FAILED);
+
+    PrefaultOptions opts;
+    opts.chunk_bytes = 2ull << 20;
+    opts.slow_chunk_secs = 60.0;
+    opts.severe_chunk_secs = 120.0;
+    const PrefaultResult result = prefault_anonymous_mapping(ptr, size, opts);
+
+    EXPECT_EQ(result.bytes, size);
+    EXPECT_EQ(result.nohugepage_bytes, 0u);
+    const size_t page_size = static_cast<size_t>(getpagesize());
+    EXPECT_EQ(resident_pages(ptr, size), size / page_size);
+    munmap(ptr, size);
+}
+
+TEST(PrefaultTest, SlowChunksTriggerNoHugePageFallbackOnTail) {
+    // 128 MiB with 2 MiB chunks ensures every worker has >= 2 chunks (even on
+    // 16-core hosts, 128 MiB / 16 = 8 MiB = 4 chunks per worker) so a stalled
+    // first chunk advises MADV_NOHUGEPAGE on the remaining tail.
+    const size_t size = 128ull << 20;
+    void* ptr = mmap(nullptr, size, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    ASSERT_NE(ptr, MAP_FAILED);
+    madvise(ptr, size, MADV_HUGEPAGE);
+
+    PrefaultOptions opts;
+    opts.chunk_bytes = 2ull << 20;
+    opts.slow_chunk_secs = 0.0;
+    opts.severe_chunk_secs = 0.0;
+    opts.allow_nohugepage_fallback = true;
+    const PrefaultResult result = prefault_anonymous_mapping(ptr, size, opts);
+
+    EXPECT_EQ(result.bytes, size);
+    EXPECT_GT(result.nohugepage_bytes, 0u);
+    EXPECT_LT(result.nohugepage_bytes, size);
+    const size_t page_size = static_cast<size_t>(getpagesize());
+    EXPECT_EQ(resident_pages(ptr, size), size / page_size);
+    munmap(ptr, size);
+}
+
+TEST(PrefaultTest, DisabledNoHugePageFallbackNeverSwitches) {
+    const size_t size = 128ull << 20;
+    void* ptr = mmap(nullptr, size, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    ASSERT_NE(ptr, MAP_FAILED);
+
+    PrefaultOptions opts;
+    opts.chunk_bytes = 2ull << 20;
+    opts.slow_chunk_secs = 0.0;
+    opts.severe_chunk_secs = 0.0;
+    opts.allow_nohugepage_fallback = false;
+    const PrefaultResult result = prefault_anonymous_mapping(ptr, size, opts);
+
+    EXPECT_EQ(result.bytes, size);
+    EXPECT_EQ(result.nohugepage_bytes, 0u);
+    const size_t page_size = static_cast<size_t>(getpagesize());
+    EXPECT_EQ(resident_pages(ptr, size), size / page_size);
+    munmap(ptr, size);
+}

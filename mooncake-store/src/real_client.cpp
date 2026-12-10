@@ -988,6 +988,21 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
             }
             return *parsed;
         }();
+        const bool prefault_nohugepage_fallback = [] {
+            const char *raw =
+                std::getenv("MC_STORE_PREFAULT_NOHUGEPAGE_FALLBACK");
+            if (raw == nullptr || raw[0] == '\0') {
+                return true;
+            }
+            const auto parsed = TryParseBool(raw);
+            if (!parsed.has_value()) {
+                LOG(WARNING)
+                    << "Invalid MC_STORE_PREFAULT_NOHUGEPAGE_FALLBACK='" << raw
+                    << "', keeping default true";
+                return true;
+            }
+            return *parsed;
+        }();
 
         while (global_segment_size > 0) {
             size_t segment_size =
@@ -1095,13 +1110,24 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
             }
 
             if (prefault_segment && lazily_mapped) {
+                PrefaultOptions prefault_opts;
+                prefault_opts.allow_nohugepage_fallback =
+                    prefault_nohugepage_fallback;
                 const auto t0 = std::chrono::steady_clock::now();
-                const PrefaultResult prefaulted =
-                    prefault_anonymous_mapping(ptr, mapped_size);
+                const PrefaultResult prefaulted = prefault_anonymous_mapping(
+                    ptr, mapped_size, prefault_opts);
                 const double seconds =
                     std::chrono::duration<double>(
                         std::chrono::steady_clock::now() - t0)
                         .count();
+                std::string fallback_note;
+                if (prefaulted.nohugepage_bytes > 0) {
+                    fallback_note =
+                        ", nohugepage_fallback=" +
+                        std::to_string(prefaulted.nohugepage_bytes /
+                                       BYTES_PER_GIB) +
+                        " GiB";
+                }
                 LOG(INFO) << "Prefaulted segment: " << prefaulted.bytes
                           << " bytes in " << seconds << " s ("
                           << (seconds > 0 ? prefaulted.bytes / BYTES_PER_GIB /
@@ -1110,7 +1136,7 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
                           << " GiB/s, "
                           << (prefaulted.used_madvise ? "MADV_POPULATE_WRITE"
                                                       : "page writes")
-                          << ")";
+                          << fallback_note << ")";
             }
 
             auto pinned_region =

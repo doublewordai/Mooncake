@@ -18,7 +18,9 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <csignal>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -310,6 +312,10 @@ void populate_hugetlb_numa_mapping(void *ptr, size_t total_size,
 #define MADV_POPULATE_WRITE 23  // Linux 5.14; older headers lack it
 #endif
 
+#ifndef MADV_NOHUGEPAGE
+#define MADV_NOHUGEPAGE 15
+#endif
+
 namespace {
 
 // Populates [begin, begin + len). Returns whether madvise did it.
@@ -325,38 +331,108 @@ bool prefault_range(char *begin, size_t len) {
     return false;
 }
 
+// Advises MADV_NOHUGEPAGE on the page-aligned subrange inside
+// [begin, begin + len). Returns the advised byte count, or 0 on failure.
+size_t disable_thp_range(char *begin, size_t len) {
+    const size_t page_size = static_cast<size_t>(getpagesize());
+    const auto addr = reinterpret_cast<uintptr_t>(begin);
+    const uintptr_t aligned_addr = (addr + page_size - 1) & ~(page_size - 1);
+    const size_t skip = static_cast<size_t>(aligned_addr - addr);
+    if (skip >= len) {
+        return 0;
+    }
+    const size_t aligned_len = (len - skip) & ~(page_size - 1);
+    if (aligned_len == 0) {
+        return 0;
+    }
+    if (madvise(reinterpret_cast<void *>(aligned_addr), aligned_len,
+                MADV_NOHUGEPAGE) == 0) {
+        return aligned_len;
+    }
+    return 0;
+}
+
 }  // namespace
 
-PrefaultResult prefault_anonymous_mapping(void *ptr, size_t size) {
+PrefaultResult prefault_anonymous_mapping(void *ptr, size_t size,
+                                          const PrefaultOptions &options) {
     PrefaultResult result;
     if (ptr == nullptr || size == 0) {
         return result;
     }
-    constexpr size_t kChunk = 2 * 1024 * 1024;  // one x86-64 THP
-    const size_t chunks = (size + kChunk - 1) / kChunk;
+    constexpr size_t kHugePage = 2 * 1024 * 1024;  // one x86-64 THP
+    const size_t stride =
+        options.chunk_bytes == 0
+            ? kHugePage
+            : ((options.chunk_bytes + kHugePage - 1) / kHugePage) * kHugePage;
+    const size_t chunks = (size + kHugePage - 1) / kHugePage;
     const size_t num_threads = touch_thread_count(chunks);
     const size_t chunks_per_thread = (chunks + num_threads - 1) / num_threads;
 
     auto *base = static_cast<char *>(ptr);
     std::atomic<bool> all_madvise{true};
+    std::atomic<size_t> nohugepage_bytes{0};
     {
         std::vector<std::jthread> threads;
         threads.reserve(num_threads);
         for (size_t i = 0; i < num_threads; ++i) {
-            const size_t begin = i * chunks_per_thread * kChunk;
+            const size_t begin = i * chunks_per_thread * kHugePage;
             if (begin >= size) {
                 break;
             }
             const size_t len =
-                std::min(chunks_per_thread * kChunk, size - begin);
-            threads.emplace_back([&all_madvise, base, begin, len] {
-                if (!prefault_range(base + begin, len)) {
-                    all_madvise.store(false, std::memory_order_relaxed);
+                std::min(chunks_per_thread * kHugePage, size - begin);
+            threads.emplace_back([&all_madvise, &nohugepage_bytes, &options,
+                                  base, begin, len, stride] {
+                bool disabled_thp = false;
+                size_t slow_streak = 0;
+                const size_t streak_limit =
+                    std::max<size_t>(1, options.consecutive_slow_limit);
+                for (size_t offset = 0; offset < len;) {
+                    const size_t step = std::min(stride, len - offset);
+                    const auto t0 = std::chrono::steady_clock::now();
+                    if (!prefault_range(base + begin + offset, step)) {
+                        all_madvise.store(false, std::memory_order_relaxed);
+                    }
+                    const double elapsed =
+                        std::chrono::duration<double>(
+                            std::chrono::steady_clock::now() - t0)
+                            .count();
+                    offset += step;
+
+                    if (!disabled_thp && options.allow_nohugepage_fallback &&
+                        offset < len && step >= kHugePage) {
+                        const double scale = static_cast<double>(step) /
+                                             static_cast<double>(stride);
+                        const double slow_limit =
+                            options.slow_chunk_secs * scale;
+                        const double severe_limit =
+                            options.severe_chunk_secs * scale;
+                        bool trigger = elapsed >= severe_limit;
+                        if (!trigger) {
+                            if (elapsed >= slow_limit) {
+                                ++slow_streak;
+                                trigger = slow_streak >= streak_limit;
+                            } else {
+                                slow_streak = 0;
+                            }
+                        }
+                        if (trigger) {
+                            const size_t advised = disable_thp_range(
+                                base + begin + offset, len - offset);
+                            if (advised > 0) {
+                                nohugepage_bytes.fetch_add(
+                                    advised, std::memory_order_relaxed);
+                            }
+                            disabled_thp = true;
+                        }
+                    }
                 }
             });
         }
     }  // jthreads join here
     result.bytes = size;
+    result.nohugepage_bytes = nohugepage_bytes.load();
     result.used_madvise = all_madvise.load();
     return result;
 }

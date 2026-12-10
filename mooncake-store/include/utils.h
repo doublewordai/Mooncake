@@ -358,23 +358,51 @@ void populate_hugetlb_numa_mapping(void* ptr, size_t total_size,
                                    const std::vector<int>& numa_nodes);
 
 struct PrefaultResult {
-    size_t bytes = 0;           // bytes populated
-    bool used_madvise = false;  // every range took MADV_POPULATE_WRITE
+    size_t bytes = 0;             // bytes populated
+    size_t nohugepage_bytes = 0;  // tail bytes switched to MADV_NOHUGEPAGE
+    bool used_madvise = false;    // every range took MADV_POPULATE_WRITE
+};
+
+struct PrefaultOptions {
+    // Sub-chunk stride for each worker's prefault calls (rounded up to a
+    // multiple of 2 MiB). Keeping each syscall small lets a worker detect
+    // synchronous THP compaction within ~1-2 s instead of stalling inside one
+    // monolithic multi-GiB madvise(MADV_POPULATE_WRITE).
+    size_t chunk_bytes = 16ull << 20;
+    // Per-worker duration thresholds for a full chunk_bytes stride:
+    // consecutive chunks slower than slow_chunk_secs (< 64 MiB/s per worker,
+    // < 1 GiB/s across 16 workers) or a single chunk slower than
+    // severe_chunk_secs (< 16 MiB/s per worker) indicate compaction stalls.
+    double slow_chunk_secs = 0.25;
+    double severe_chunk_secs = 1.0;
+    size_t consecutive_slow_limit = 2;
+    // When true, a worker that hits synchronous THP compaction advises
+    // MADV_NOHUGEPAGE on its remaining unfaulted range so already-populated
+    // huge pages stay intact while the tail populates quickly on 4 KiB pages.
+    bool allow_nohugepage_fallback = true;
 };
 
 /**
  * @brief Fault in every page of a fresh anonymous mapping, in parallel.
  *
- * Each worker populates its range with madvise(MADV_POPULATE_WRITE) (Linux
- * 5.14+), which allocates the pages, transparent huge pages included, without
- * touching their contents; where that is refused it writes one byte per base
- * page instead. Ranges are split on 2 MiB boundaries so no huge page is shared
- * between workers. A lazily mapped segment otherwise takes these faults while
- * serving, and on a host short of free contiguous memory each transparent huge
- * page fault compacts synchronously, stalling the faulting thread for seconds.
+ * Each worker populates its range in chunk_bytes strides with
+ * madvise(MADV_POPULATE_WRITE) (Linux 5.14+), which allocates the pages,
+ * transparent huge pages included, without touching their contents; where that
+ * is refused it writes one byte per base page instead. Ranges are split on
+ * 2 MiB boundaries so no huge page is shared between workers. A lazily mapped
+ * segment otherwise takes these faults while serving, and on a host short of
+ * free contiguous memory each transparent huge page fault compacts
+ * synchronously, stalling the faulting thread for seconds.
+ *
+ * When allow_nohugepage_fallback is set and a host's contiguous 2 MiB blocks
+ * are exhausted (e.g. a fragmented node or a read-only cache staged in 4 KiB
+ * tmpfs), any worker whose chunks stall in synchronous compaction calls
+ * madvise(MADV_NOHUGEPAGE) on its remaining unfaulted tail so startup finishes
+ * cleanly on base pages without dropping already-faulted huge pages.
  * Call this only for a newly allocated mapping whose contents may be zeroed.
  */
-PrefaultResult prefault_anonymous_mapping(void* ptr, size_t size);
+PrefaultResult prefault_anonymous_mapping(void* ptr, size_t size,
+                                          const PrefaultOptions& options = {});
 
 /**
  * Allocate mmap-backed buffer memory for host KV / transfer buffers.

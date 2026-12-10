@@ -10,6 +10,10 @@
 #include <thread>
 #include <unistd.h>
 #include <errno.h>
+#include <cstring>
+#include <sys/mman.h>
+#include <algorithm>
+#include <vector>
 
 using namespace mooncake;
 
@@ -267,4 +271,102 @@ TEST(UtilsTest, AutoPortBinderCustomRange) {
 
     EXPECT_GE(port, 50000);
     EXPECT_LE(port, 50100);
+}
+
+namespace {
+
+size_t resident_pages(void* ptr, size_t size) {
+    const size_t page_size = static_cast<size_t>(getpagesize());
+    std::vector<unsigned char> resident((size + page_size - 1) / page_size);
+    EXPECT_EQ(mincore(ptr, size, resident.data()), 0) << std::strerror(errno);
+    return std::count_if(resident.begin(), resident.end(),
+                         [](unsigned char page) { return (page & 1) != 0; });
+}
+
+}  // namespace
+
+TEST(PrefaultTest, PopulatesEveryPageOfAFreshMapping) {
+    // Not a multiple of 2 MiB, so the last worker's range is partial.
+    const size_t size = (64ull << 20) + 3 * static_cast<size_t>(getpagesize());
+    void* ptr = mmap(nullptr, size, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    ASSERT_NE(ptr, MAP_FAILED);
+    EXPECT_EQ(resident_pages(ptr, size), 0u);
+
+    const PrefaultResult result = prefault_anonymous_mapping(ptr, size);
+
+    EXPECT_EQ(result.bytes, size);
+    const size_t page_size = static_cast<size_t>(getpagesize());
+    EXPECT_EQ(resident_pages(ptr, size), (size + page_size - 1) / page_size);
+    munmap(ptr, size);
+}
+
+TEST(PrefaultTest, NullOrEmptyMappingIsANoOp) {
+    EXPECT_EQ(prefault_anonymous_mapping(nullptr, 1 << 20).bytes, 0u);
+    int stack_value = 0;
+    EXPECT_EQ(prefault_anonymous_mapping(&stack_value, 0).bytes, 0u);
+}
+
+TEST(PrefaultTest, FastChunksDoNotTriggerNoHugePageFallback) {
+    const size_t size = 64ull << 20;
+    void* ptr = mmap(nullptr, size, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    ASSERT_NE(ptr, MAP_FAILED);
+
+    PrefaultOptions opts;
+    opts.chunk_bytes = 2ull << 20;
+    opts.slow_chunk_secs = 60.0;
+    opts.severe_chunk_secs = 120.0;
+    const PrefaultResult result = prefault_anonymous_mapping(ptr, size, opts);
+
+    EXPECT_EQ(result.bytes, size);
+    EXPECT_EQ(result.nohugepage_bytes, 0u);
+    const size_t page_size = static_cast<size_t>(getpagesize());
+    EXPECT_EQ(resident_pages(ptr, size), size / page_size);
+    munmap(ptr, size);
+}
+
+TEST(PrefaultTest, SlowChunksTriggerNoHugePageFallbackOnTail) {
+    // 128 MiB with 2 MiB chunks ensures every worker has >= 2 chunks (even on
+    // 16-core hosts, 128 MiB / 16 = 8 MiB = 4 chunks per worker) so a stalled
+    // first chunk advises MADV_NOHUGEPAGE on the remaining tail.
+    const size_t size = 128ull << 20;
+    void* ptr = mmap(nullptr, size, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    ASSERT_NE(ptr, MAP_FAILED);
+    madvise(ptr, size, MADV_HUGEPAGE);
+
+    PrefaultOptions opts;
+    opts.chunk_bytes = 2ull << 20;
+    opts.slow_chunk_secs = 0.0;
+    opts.severe_chunk_secs = 0.0;
+    opts.allow_nohugepage_fallback = true;
+    const PrefaultResult result = prefault_anonymous_mapping(ptr, size, opts);
+
+    EXPECT_EQ(result.bytes, size);
+    EXPECT_GT(result.nohugepage_bytes, 0u);
+    EXPECT_LT(result.nohugepage_bytes, size);
+    const size_t page_size = static_cast<size_t>(getpagesize());
+    EXPECT_EQ(resident_pages(ptr, size), size / page_size);
+    munmap(ptr, size);
+}
+
+TEST(PrefaultTest, DisabledNoHugePageFallbackNeverSwitches) {
+    const size_t size = 128ull << 20;
+    void* ptr = mmap(nullptr, size, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    ASSERT_NE(ptr, MAP_FAILED);
+
+    PrefaultOptions opts;
+    opts.chunk_bytes = 2ull << 20;
+    opts.slow_chunk_secs = 0.0;
+    opts.severe_chunk_secs = 0.0;
+    opts.allow_nohugepage_fallback = false;
+    const PrefaultResult result = prefault_anonymous_mapping(ptr, size, opts);
+
+    EXPECT_EQ(result.bytes, size);
+    EXPECT_EQ(result.nohugepage_bytes, 0u);
+    const size_t page_size = static_cast<size_t>(getpagesize());
+    EXPECT_EQ(resident_pages(ptr, size), size / page_size);
+    munmap(ptr, size);
 }
